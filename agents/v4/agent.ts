@@ -182,7 +182,9 @@ export function createV4Agent(ctx: AgentContext, options: V4Options = {}): Resta
             sessionApiMs: message.duration_api_ms,
             sessionCostUsd: message.total_cost_usd,
           });
-          if (fatal) throw new Error(`Claude Agent SDK: ${fatal}`);
+          // A refusal can come flagged invalid_request as well: the model declined, the setup is fine.
+          const refused = fatal === "invalid_request" && message.stop_reason === "refusal";
+          if (fatal && !refused) throw new Error(`Claude Agent SDK: ${fatal}`);
 
           const text = message.subtype === "success" && !message.is_error ? message.result.trim() : "";
           const reply =

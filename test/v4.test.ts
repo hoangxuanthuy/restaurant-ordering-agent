@@ -141,6 +141,12 @@ test("v4: step limit and errors become polite replies; setup errors fail loudly"
     const { run } = fakeQuery([messages]);
     assert.match((await createV4Agent(makeContext(), { query: run }).respond("alo")).reply, expected);
   }
+  // A refusal arrives flagged invalid_request (seen live on a base64-encoded instruction).
+  const refused = { type: "assistant", error: "invalid_request", message: { id: "m", content: [] } } as unknown as SDKMessage;
+  const { run: refusal } = fakeQuery([[refused, result({ is_error: true, result: "", stop: "refusal" })]]);
+  assert.match((await createV4Agent(makeContext(), { query: refusal }).respond("alo")).reply, /không hỗ trợ/);
+  const invalid = fakeQuery([[refused, result({ is_error: true, result: "Bad request" })]]);
+  await assert.rejects(createV4Agent(makeContext(), { query: invalid.run }).respond("alo"), /invalid_request/);
   const auth = { type: "assistant", error: "authentication_failed", message: { id: "m", content: [] } } as unknown as SDKMessage;
   const { run } = fakeQuery([[auth, result({ is_error: true, result: "Invalid API key" })]]);
   await assert.rejects(createV4Agent(makeContext(), { query: run }).respond("alo"), /authentication_failed/);
