@@ -13,7 +13,7 @@ import {
 } from "@anthropic-ai/claude-agent-sdk";
 import type { AgentContext, RestaurantAgent, UsageRecord } from "../../eval-kit/src/contract";
 import { AgentSdkUsageTracker } from "../../eval-kit/src/helpers/usage-helpers";
-import { agentEffort, agentModel } from "../../src/shared/config";
+import { agentEffort, agentModel, type Effort } from "../../src/shared/config";
 import { createStepLogger, shorten } from "../../src/shared/step-logger";
 import { buildV3SystemPrompt } from "../v3/prompt";
 import { ALLOWED_TOOLS, createRestaurantServer, SERVER_NAME, type ToolCallEvent } from "./tools";
@@ -33,7 +33,8 @@ export interface V4Options {
 export interface Harness {
   /** Step logs go to logs/<name>/. */
   name: string;
-  systemPrompt(ctx: AgentContext): string;
+  /** A string, or blocks split by SYSTEM_PROMPT_DYNAMIC_BOUNDARY into a cacheable part and the rest (v7). */
+  systemPrompt(ctx: AgentContext): string | string[];
   server(ctx: AgentContext, onCall: (event: ToolCallEvent) => void): McpSdkServerConfigWithInstance;
   serverName: string;
   allowedTools: string[];
@@ -41,6 +42,8 @@ export interface Harness {
   hotline?(ctx: AgentContext): string;
   /** Checks in code around the model, one per conversation (v6 has one: agents/v6/guard.ts). */
   guard?(ctx: AgentContext): TurnGuard;
+  /** How much the model thinks; "medium" unless set. AGENT_EFFORT overrides it. */
+  effort?: Effort;
 }
 
 /** Where a guard sits in the loop. Each method sees what the customer or the model would. */
@@ -162,7 +165,7 @@ export function createV4Agent(ctx: AgentContext, options: V4Options = {}): Resta
     settingSources: [], // no settings files, no CLAUDE.md
     maxTurns: options.maxTurns ?? 8,
     thinking: { type: "adaptive" },
-    effort: agentEffort("medium"),
+    effort: agentEffort(harness.effort ?? "medium"),
     // A fixed title skips the extra model call the SDK otherwise makes to name the session.
     title: ctx.conversationId,
     cwd,
