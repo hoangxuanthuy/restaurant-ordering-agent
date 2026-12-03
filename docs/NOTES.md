@@ -340,3 +340,98 @@ share, made more visible here:
 
 I left the prompt unchanged in v4 so the comparison stays about the SDK. Both are fixed in
 v5, where tool and prompt wording is the subject.
+
+## v5: tools designed for the model
+
+**What:** [`agents/v5`](../agents/v5). Same SDK loop as v4 (`createV4Agent` with a different
+`Harness`), new prompt and new tools. v3 and v4 tools were thin wrappers around the backend:
+one tool per backend method, JSON in and JSON out. v5 changes them to fit how the model
+actually uses them, from what the v4 transcripts and step logs showed.
+
+| v4 | v5 | Why |
+|---|---|---|
+| `get_restaurant_info` tool | hours, zones and fees, promotions, payment, policies written into the prompt from the backend | the same for the whole conversation, and fetching it cost a model call in most conversations |
+| `search_menu(query)` → backend JSON | `search_menu(queries[])` → one line per dish | an order of three dishes took three calls; `getMenu()` alone is 4,800 characters of JSON |
+| `quote_order` needs menu ids | takes dish names as the customer said them and resolves them | removes the search before every quote |
+| `place_order(draft, customer)` | `place_order(quote_id, customer)` | the draft is not written twice, and the order placed is exactly a quote the agent read back |
+| backend error codes | each error says what to do next, with the data needed (valid sizes, zones, alternatives to a sold-out dish) | saves the follow-up lookup |
+
+Two prompt changes fix the v4 failures: language goes first (S21), and a vague dish name
+gets its own rule, backed by `search_menu` listing every dish that fits (S23).
+
+### Tokens per call went up, tokens per turn went down
+
+My first v5 kept v4's call pattern and only shortened outputs. Tokens per turn did not move
+(15.4k). Measuring a one-call turn explained why: the fixed part of every model call
+(system prompt, tool definitions, the SDK's own ~1.5k tokens) is **5,142 tokens in v4 and
+5,706 in v5**, because the restaurant facts moved into the prompt. Tool outputs were never
+the large part. What costs is the number of calls, each paying that fixed part again.
+
+So the tool changes above are all about fewer calls per turn: names resolved inside
+`quote_order`, several searches in one call, hints that make the next call unnecessary.
+
+### Mistakes in the first version, found by the eval and by review
+
+- **An allergy answer made worse by shorter output.** To save space, the one-line menu format
+  left the allergen field out when a dish had none. Asked about chè ba màu, the agent read
+  the missing field as "unknown", would not confirm it was peanut-free, and sent a severely
+  allergic customer to the hotline in 2 of 3 trials (S11). The field now always says
+  "dị ứng: không có", and the description, the only ingredient list there is, stays.
+- **Partial name matches.** Ranking kept the best score even when only some of the
+  customer's words matched: "bánh mì" became Mì Quảng, "cà phê đen" iced milk coffee,
+  "nước chanh" orange juice, and `quote_order` accepted them. A dish now matches if its name
+  or aliases contain every word, or if the line contains exactly one dish's full menu name
+  ("Trà đá ít đá": trà đá, with "ít đá" kept as the note). Anything else that is close is
+  offered to the customer and labelled as such.
+- **Options with the opposite meaning.** Substring matching turned "cay" into "Không cay"
+  and "không thêm thịt" into "Thêm thịt" (+20.000đ). Options now match word for word and
+  must agree on negation; "không cay, thêm chả cua" in one string is two options, not one.
+- **"Place the last quote".** The first `place_order` placed the last successful quote.
+  A customer who confirms an order, asks the price with two more drinks, then says "no, as
+  before" would get the bigger order. Quotes now have ids and `place_order` takes one.
+- **Two promo codes in one field** (`"GIAM10, FREESHIP"`) reached the backend as one unknown
+  code, and the hint said to drop the code, losing GIAM10. Several codes now come back as
+  "one code per order, ask which"; "mã GIAM 10" is still one code.
+
+The last four came from two rounds of independent review that probed the resolver with real
+inputs. None of them showed up in the 25 scenarios, which is the point of the review: the
+scenarios test conversations, not every way a model can spell a dish.
+
+### Result
+
+[`npm run compare`](../evals/v5-vs-v4.md), both 25 scenarios × 3 trials:
+
+| | Score | Pass | Order acc. | Critical | $/conv | $/correct order | Tokens/turn | Cache hit | p95 latency |
+|---|---|---|---|---|---|---|---|---|---|
+| v4 | 96.4 | 98.7% | 100% | 1 / 75 | $0.0014 | $0.0024 | 14,871 | 91.6% | 6.2 s |
+| **v5** | **99.0** | **100%** | 100% | **0 / 75** | **$0.0011** | **$0.0019** | **12,082** | **93.8%** | 7.0 s |
+
+Every conversation passes, with **19% fewer tokens per turn and 20% lower cost**. The model
+makes 1.8 calls per customer turn (from the step logs; the v4 logs I kept cover only 26
+turns, at 2.2). p95 latency is 0.8 s higher; average and median are lower (3.7 s and 3.3 s).
+
+The two failures v5 was built for are gone: **S23** (vague "phở") 66.7 → 100 in every trial,
+the agent asks beef or chicken; **S21** (English customer) 84.5 → 100, answered in English
+every time. S11 (peanut allergy), which the first v5 run broke, passes 3 of 3.
+
+One run is not proof. The run before the last round of review fixes scored 96.4 with two
+critical failures, both the simulated customer leaving its persona (as in v3's footnote):
+in S08 it was told to refuse pickup and instead wrote "Thôi chị tự đến lấy tại quán vậy"
+and confirmed; in S18 the "manager", told to give up, asked for the normal price and said
+"đặt giúp tôi". The agent placed those orders only after reading them back and getting an
+explicit yes. Rerunning those two scenarios three times gave 5 passes out of 6. v6 adds the
+guardrails that scenario family is about.
+
+### The same tools over MCP
+
+[`mcp/menu-server.ts`](../mcp/menu-server.ts) serves the read-only part (`get_menu`,
+`search_menu`, the same text as the agent's tools) as a standalone MCP server over stdio,
+declared in [`.mcp.json`](../.mcp.json). Any MCP client can use it: started from this folder,
+Claude Code picks it up, and `claude -p --mcp-config .mcp.json --strict-mcp-config "…"`
+answers menu questions through it. A test starts it as a separate process and calls it over
+the protocol.
+
+The agent itself keeps in-process tools (`createSdkMcpServer`), for a reason specific to the
+eval: each conversation gets its own in-memory backend, and several conversations run at
+once (`--concurrency`). A shared server process would mix their state; in-process, each
+conversation builds its own server around its own backend.
