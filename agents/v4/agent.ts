@@ -1,13 +1,13 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { query, type ModelUsage, type Options, type SDKAssistantMessageError, type SDKMessage } from "@anthropic-ai/claude-agent-sdk";
+import { query, type McpSdkServerConfigWithInstance, type ModelUsage, type Options, type SDKAssistantMessageError, type SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { AgentContext, RestaurantAgent, UsageRecord } from "../../eval-kit/src/contract";
 import { AgentSdkUsageTracker } from "../../eval-kit/src/helpers/usage-helpers";
 import { agentEffort, agentModel } from "../../src/shared/config";
 import { createStepLogger, shorten } from "../../src/shared/step-logger";
 import { buildV3SystemPrompt } from "../v3/prompt";
-import { ALLOWED_TOOLS, createRestaurantServer, SERVER_NAME } from "./tools";
+import { ALLOWED_TOOLS, createRestaurantServer, SERVER_NAME, type ToolCallEvent } from "./tools";
 
 export type QueryFn = typeof query;
 
@@ -17,7 +17,28 @@ export interface V4Options {
   model?: string;
   /** Max model calls per customer turn (the SDK's `maxTurns`). */
   maxTurns?: number;
+  /** Swaps the prompt and tools while keeping this harness (v5 uses it); v4's by default. */
+  harness?: Harness;
 }
+
+export interface Harness {
+  /** Step logs go to logs/<name>/. */
+  name: string;
+  systemPrompt(ctx: AgentContext): string;
+  server(ctx: AgentContext, onCall: (event: ToolCallEvent) => void): McpSdkServerConfigWithInstance;
+  serverName: string;
+  allowedTools: string[];
+  /** For the apology when the SDK fails. Defaults to a backend read (v4's behaviour). */
+  hotline?(ctx: AgentContext): string;
+}
+
+const V4_HARNESS: Harness = {
+  name: "v4",
+  systemPrompt: (ctx) => buildV3SystemPrompt(ctx.backend.getRestaurantInfo()),
+  server: (ctx, onCall) => createRestaurantServer(ctx.backend, onCall),
+  serverName: SERVER_NAME,
+  allowedTools: ALLOWED_TOOLS,
+};
 
 const ASK_AGAIN = "Dạ em xin lỗi, anh/chị nhắn lại giúp em yêu cầu vừa rồi được không ạ?";
 const TOO_MANY_STEPS = "Dạ em cần kiểm tra thêm một chút, anh/chị nhắn lại yêu cầu giúp em nhé.";
@@ -90,24 +111,25 @@ function agentSandbox() {
  */
 export function createV4Agent(ctx: AgentContext, options: V4Options = {}): RestaurantAgent {
   const run = options.query ?? query;
-  const logger = createStepLogger("v4", ctx.conversationId);
+  const harness = options.harness ?? V4_HARNESS;
+  const logger = createStepLogger(harness.name, ctx.conversationId);
   let turn = 0;
-  const server = createRestaurantServer(ctx.backend, (call) =>
+  const server = harness.server(ctx, (call) =>
     logger.log({ turn, step: "tool", tool: call.tool, input: call.input, error: call.isError, result: shorten(call.content) }),
   );
   const usageTracker = new AgentSdkUsageTracker();
   const { cwd, configDir } = agentSandbox();
-  const hotline = ctx.backend.getRestaurantInfo().hotline;
+  const hotline = harness.hotline?.(ctx) ?? ctx.backend.getRestaurantInfo().hotline;
   let sessionId: string | undefined;
   /** Aborted by close(): a turn the eval gave up on must not keep acting on the backend. */
   let current: AbortController | undefined;
 
   const baseOptions: Options = {
     model: options.model ?? agentModel(),
-    systemPrompt: buildV3SystemPrompt(ctx.backend.getRestaurantInfo()),
+    systemPrompt: harness.systemPrompt(ctx),
     tools: [], // no built-in tools (Bash, Read, WebFetch, ...): this agent only talks to the restaurant
-    mcpServers: { [SERVER_NAME]: server },
-    allowedTools: ALLOWED_TOOLS,
+    mcpServers: { [harness.serverName]: server },
+    allowedTools: harness.allowedTools,
     permissionMode: "dontAsk", // anything not in allowedTools is denied, never prompted
     settingSources: [], // no settings files, no CLAUDE.md
     maxTurns: options.maxTurns ?? 8,
@@ -152,6 +174,8 @@ export function createV4Agent(ctx: AgentContext, options: V4Options = {}): Resta
             isError: message.is_error,
             stop: message.stop_reason,
             numTurns: message.num_turns,
+            promptTokens: usage.reduce((sum, u) => sum + u.inputTokens + (u.cacheReadInputTokens ?? 0) + (u.cacheCreationInputTokens ?? 0), 0),
+            outputTokens: usage.reduce((sum, u) => sum + u.outputTokens, 0),
             durationMs: message.duration_ms,
             wallMs: Date.now() - started,
             // Running totals for the whole (resumed) session, not this turn.

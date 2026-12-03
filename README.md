@@ -20,6 +20,7 @@ conversation. Nothing is claimed without a report in [`evals/`](evals).
 | [v2](docs/NOTES.md#v2-a-real-prompt-and-structured-output) | Structured output: the model picks an action as JSON, code calls the backend | 96.1 | 95% | 93% | 0 / 75 | $0.0044 |
 | [v3](docs/NOTES.md#v3-tools-and-a-hand-written-agent-loop) | Tool use: 8 strict tools, hand-written agent loop, step log | 96.5 | 97% | 98% | 1 / 75 ¹ | $0.0045 |
 | [v4](docs/NOTES.md#v4-the-same-agent-on-the-claude-agent-sdk) | Claude Agent SDK: Zod tools on an in-process MCP server, sessions, automatic caching | 96.4 | 99% | 100% | 1 / 75 | $0.0014 |
+| [v5](docs/NOTES.md#v5-tools-designed-for-the-model) | Tools designed for the model: dish names resolved in the tool, quote ids, text outputs, error hints; menu as a stdio MCP server | 99.0 | 100% | 100% | 0 / 75 | $0.0011 |
 
 All runs: agent, customer simulator and judge on `claude-haiku-5-5`, 25 scenarios × 3 trials.
 
@@ -58,8 +59,16 @@ Requires Node.js 22+ and an Anthropic API key.
 npm install
 cp .env.example .env          # then put your key in ANTHROPIC_API_KEY
 npm test                      # unit tests, no network
-npm run eval -- --agent agents/v4.ts --only S01,S07
-npm run chat -- --agent agents/v4.ts   # talk to an agent yourself
+npm run eval -- --agent agents/v5.ts --only S01,S07
+npm run chat -- --agent agents/v5.ts   # talk to an agent yourself
+```
+
+The menu tools are also a standalone MCP server ([`mcp/menu-server.ts`](mcp/menu-server.ts),
+declared in [`.mcp.json`](.mcp.json)), usable from Claude Code or any MCP client:
+
+```bash
+claude -p --mcp-config .mcp.json --strict-mcp-config --allowedTools mcp__bep-nha-minh \
+  "Quán có những món tráng miệng nào, món nào không có chất gây dị ứng?"
 ```
 
 ## Repository layout
@@ -67,6 +76,7 @@ npm run chat -- --agent agents/v4.ts   # talk to an agent yourself
 ```
 agents/        one entry file per milestone (agents/vN.ts) + its implementation folder
 src/shared/    code shared across milestones (API client, error handling, config)
+mcp/           the read-only menu tools as a stdio MCP server
 test/          unit tests with a scripted model client (no network, no cost)
 evals/         committed eval reports and transcripts for every milestone
 eval-kit/      the course's evaluation harness, vendored unchanged

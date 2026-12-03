@@ -10,5 +10,5 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["eval-kit/src", "eval-kit/examples", "eval-kit/test", "agents", "src", "test"]
+  "include": ["eval-kit/src", "eval-kit/examples", "eval-kit/test", "agents", "mcp", "src", "test"]
 }
