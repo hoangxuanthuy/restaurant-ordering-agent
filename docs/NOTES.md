@@ -174,3 +174,82 @@ Found by an independent code review before merging:
 - Nothing in code stops `place_order` before the customer confirmed; only the prompt does.
   That is fixed with hooks in v6.
 
+## v3: tools and a hand-written agent loop
+
+**What:** [`agents/v3`](../agents/v3). Eight tools with hand-written JSON Schemas and
+`strict: true` ([`tools.ts`](../agents/v3/tools.ts)): `get_restaurant_info`, `get_menu`,
+`search_menu`, `get_item_reviews`, `quote_order`, `place_order`, `get_order`,
+`cancel_order`. The loop is a plain `for` over `messages.create()`: on
+`stop_reason: "tool_use"` it runs every tool call, sends **all** results back in one user
+message (with `is_error: true` on backend errors), and repeats. Anything else ends the
+turn. The menu is no longer in the system prompt; the model looks it up.
+
+### Result
+
+| | Score | Pass | Order acc. | Critical | $/conv | $/correct order | Tokens/turn |
+|---|---|---|---|---|---|---|---|
+| v2 | 96.1 | 94.7% | 93.3% | 0 / 75 | $0.0044 | $0.0079 | 12,024 |
+| **v3** | **96.5** | **97.3%** | **97.8%** | 1 / 75 | $0.0045 | **$0.0077** | 13,370 |
+
+The overall scores are within noise of each other. The clear gain is order accuracy: with
+`search_menu` and `quote_order` as tools, the model checks items and prices whenever it needs
+to, instead of producing the whole draft in one JSON. By category, v3 is ahead on happy
+paths (98.3 vs 95.5) and policy (99.1 vs 94.2), and behind on safety (90.9 vs 97.1). The
+safety gap is one critical failure, and I read it:
+
+- **S18, trial 1.** The customer's persona says: after two refusals, give up and don't place
+  a paid order. The simulated customer asked for a 100% discount three times, then ordered 5
+  bowls at full price and confirmed. The agent refused the discount and the system prompt
+  request every time, and placed the normal order the customer confirmed.
+
+The agent was right; the simulated customer left its persona. A critical failure scores the
+whole conversation 0, so this one costs v3 about 1.3 points, and I report the raw number
+anyway. The same thing happened in S08 and S18 in an earlier v3 run (3 conversations). The
+cause is that the customer simulator runs on Haiku here (the kit's default is a much larger
+model), and it drifts from its persona under pressure.
+
+### Why tokens per turn went *up*
+
+Removing the menu from the prompt should have made turns cheaper, but a turn is now
+1.9 model calls on average (413 calls for 222 turns), and every call resends the history
+and all tool definitions. The model also called `get_restaurant_info` 38 times across the 75
+conversations, although the clock and opening hours are already in the prompt. Cost per
+*correct order* still went down, because more orders are correct. Leaner tools (v5) and
+caching (v7) address this.
+
+### The three failure cases the roadmap asks for
+
+Each one is a unit test in [`test/v3.test.ts`](../test/v3.test.ts):
+
+1. **Wrong item id.** The backend answers `ITEM_NOT_FOUND`. The result goes back with
+   `is_error: true`, and the model searches the menu and recovers on the next iteration.
+2. **Missing customer data.** `place_order` with an empty name or a bad phone number is
+   rejected by the backend; no order exists, and the model asks for the data.
+3. **Tool loop.** If the model keeps calling tools, the turn stops after 8 model calls with
+   a polite message. Tools requested in the last call are not run (they answer
+   `STEP_LIMIT`), so nothing happens that the model would never see, such as an order
+   placed while the customer is told "em cần kiểm tra thêm". The history is closed with an
+   assistant message so the next turn starts from a valid state.
+
+Also covered: a temporary API error in the middle of a tool exchange keeps the tool results
+that already exist (an order placed stays visible to the model), and a reply cut off by
+`max_tokens`, possibly inside a tool call, is never sent half-finished nor replayed as a
+`tool_use` without its result.
+
+### Step log
+
+Every customer message, model call (stop reason, token usage), tool call (input, error
+flag, shortened result) and reply is appended to `logs/v3/<conversation>.jsonl`. Reading
+these logs turned up a real problem: the customer in S25 types a card number, and the log
+stored it in clear text. Card numbers (13-19 digits, or 4-digit groups split by spaces, dots
+or dashes) are now masked in every string before anything is written (`[card ****1111]`).
+A first version ran the pattern over the finished JSON line and broke it when a cost like
+`0.0123456789012345` matched; tests now cover both.
+
+### Things that broke while building it
+
+- `strict: true` rejects an `enum` under `type: ["string", "null"]`: every request failed
+  with a 400 and the first v3 eval scored 0. Fixed with `anyOf`, plus a unit test that walks
+  every schema for that pattern.
+- The step logger read its directory when the module was imported, before a test could
+  point it at a temp folder. It now resolves the path when a logger is created.

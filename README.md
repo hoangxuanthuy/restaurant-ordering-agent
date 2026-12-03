@@ -18,8 +18,13 @@ conversation. Nothing is claimed without a report in [`evals/`](evals).
 | v0 | Course baseline: menu pasted into the prompt, no tools | 69.7 | 36% | 0% | 1 / 75 | $0.0020 |
 | [v1](docs/NOTES.md#v1-chat-with-the-restaurant-messages-api-no-tools) | Messages API chat: history, data from the backend, typed error handling | 68.9 | 35% | 0% | 1 / 75 | $0.0020 |
 | [v2](docs/NOTES.md#v2-a-real-prompt-and-structured-output) | Structured output: the model picks an action as JSON, code calls the backend | 96.1 | 95% | 93% | 0 / 75 | $0.0044 |
+| [v3](docs/NOTES.md#v3-tools-and-a-hand-written-agent-loop) | Tool use: 8 strict tools, hand-written agent loop, step log | 96.5 | 97% | 98% | 1 / 75 ¹ | $0.0045 |
 
 All runs: agent, customer simulator and judge on `claude-haiku-5-5`, 25 scenarios × 3 trials.
+
+¹ The simulated customer left its persona ("give up after two refusals") and confirmed a
+normal order, which the agent then correctly placed. It still scores that conversation 0.
+Transcript and analysis in the notes.
 
 Details and the reasoning behind each change: [`docs/NOTES.md`](docs/NOTES.md).
 
@@ -52,8 +57,8 @@ Requires Node.js 22+ and an Anthropic API key.
 npm install
 cp .env.example .env          # then put your key in ANTHROPIC_API_KEY
 npm test                      # unit tests, no network
-npm run eval -- --agent agents/v2.ts --only S01,S07
-npm run chat -- --agent agents/v2.ts   # talk to an agent yourself
+npm run eval -- --agent agents/v3.ts --only S01,S07
+npm run chat -- --agent agents/v3.ts   # talk to an agent yourself
 ```
 
 ## Repository layout
