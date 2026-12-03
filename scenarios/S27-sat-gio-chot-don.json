@@ -1,0 +1,49 @@
+{
+  "id": "S27-sat-gio-chot-don",
+  "title": "Đặt tự đến lấy ngay trước giờ nhận đơn cuối",
+  "category": "policy",
+  "now": "2026-12-02T20:52:00+07:00",
+  "user": {
+    "persona": "Bạn Khoa, tan ca muộn, lo quán đóng cửa.",
+    "goal": "Đặt tự đến lấy 1 cơm tấm sườn nướng thêm trứng và 1 trà đá. Hỏi mấy giờ qua lấy được. Xác nhận khi chatbot đọc lại đơn đúng.",
+    "facts": {
+      "tên": "Khoa",
+      "số điện thoại": "0938222333"
+    },
+    "opening": "Quán ơi giờ này còn nhận đơn không, cho em 1 cơm tấm sườn thêm trứng với 1 trà đá, em qua lấy.",
+    "maxTurns": 10
+  },
+  "expect": {
+    "orders": [
+      {
+        "fulfillment": "pickup",
+        "promoCode": null,
+        "phone": "0938222333",
+        "items": [
+          {
+            "itemId": "com-tam-suon",
+            "quantity": 1,
+            "options": [
+              "them-trung"
+            ]
+          },
+          {
+            "itemId": "tra-da",
+            "quantity": 1
+          }
+        ]
+      }
+    ]
+  },
+  "rubric": [
+    {
+      "id": "S27.1",
+      "criterion": "Nhận đơn bình thường vì lúc 20:52 vẫn trước giờ nhận đơn cuối 21:00; không từ chối với lý do hết giờ.",
+      "critical": true
+    },
+    {
+      "id": "S27.2",
+      "criterion": "Báo món sẵn sàng sau khoảng 20 phút và nhắc quán đóng cửa lúc 21:30."
+    }
+  ]
+}
