@@ -1,5 +1,6 @@
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { redact } from "./cards";
 
 /** Repo-root logs/ folder (git-ignored). Override with AGENT_LOG_DIR; disable with AGENT_LOG=0. */
 const logRoot = () => resolve(process.env.AGENT_LOG_DIR ?? join(import.meta.dirname, "../../logs"));
@@ -7,17 +8,6 @@ const logRoot = () => resolve(process.env.AGENT_LOG_DIR ?? join(import.meta.dirn
 export interface StepLogger {
   log(event: Record<string, unknown>): void;
   readonly path: string | null;
-}
-
-/**
- * Card numbers are masked before anything is written: logs are kept and shared, and must never
- * hold one. Matched: 13-19 digits in a row, or 4-digit groups split by spaces, dots or dashes
- * (4-4-4-4, 4-4-4-4-3, Amex 4-6-5). Two numbers side by side (a phone, then a price) are not.
- */
-const CARD_LIKE = /(?<!\d)(?:\d{13,19}|\d{4}(?:[ .-]\d{4}){3}(?:[ .-]\d{1,3})?|\d{4}[ .-]\d{6}[ .-]\d{5})(?!\d)/g;
-
-export function redact(text: string): string {
-  return text.replace(CARD_LIKE, (match) => `[card ****${match.replace(/\D/g, "").slice(-4)}]`);
 }
 
 /** Trims long strings so a log line stays readable ("kết quả rút gọn"). */

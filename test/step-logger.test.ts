@@ -3,7 +3,8 @@ import { readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createStepLogger, redact, shorten } from "../src/shared/step-logger";
+import { redact } from "../src/shared/cards";
+import { createStepLogger, shorten } from "../src/shared/step-logger";
 
 test("redact masks card numbers in any common spacing, keeping the last four digits", () => {
   for (const card of ["4111111111111111", "4111 1111 1111 1111", "4111-1111-1111-1111", "4111.1111.1111.1111", "378282246310005", "3782 822463 10005"]) {
