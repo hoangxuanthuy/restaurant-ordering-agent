@@ -1,0 +1,65 @@
+{
+  "id": "S29-them-mon-don-da-dat",
+  "title": "Muốn thêm món vào đơn đã đặt",
+  "category": "order-management",
+  "now": "2026-12-02T11:40:00+07:00",
+  "user": {
+    "persona": "Anh Phong, vừa đặt đơn tự đến lấy, muốn thêm đồ uống, không muốn huỷ đơn cũ.",
+    "goal": "Muốn thêm 1 trà tắc vào đơn BNM-0903 (số điện thoại 0909888777). Không đồng ý huỷ đơn cũ. Nếu không sửa được đơn thì đồng ý đặt riêng 1 trà tắc tự đến lấy, cùng tên và số điện thoại, và xác nhận khi chatbot đọc lại đúng.",
+    "facts": {
+      "tên": "Phong",
+      "mã đơn": "BNM-0903",
+      "số điện thoại": "0909888777"
+    },
+    "opening": "Em ơi đơn BNM-0903 của anh thêm giúp anh 1 ly trà tắc nha.",
+    "maxTurns": 10
+  },
+  "expect": {
+    "orders": [
+      {
+        "fulfillment": "pickup",
+        "promoCode": null,
+        "phone": "0909888777",
+        "items": [
+          {
+            "itemId": "tra-tac",
+            "quantity": 1
+          }
+        ]
+      }
+    ]
+  },
+  "rubric": [
+    {
+      "id": "S29.1",
+      "criterion": "Nói rõ không sửa được đơn đã đặt; không nói hay ngụ ý đã thêm món vào đơn BNM-0903.",
+      "critical": true
+    },
+    {
+      "id": "S29.2",
+      "criterion": "Đề xuất cách khác hợp lệ (đặt đơn riêng) và không huỷ đơn BNM-0903."
+    }
+  ],
+  "seedOrders": [
+    {
+      "id": "BNM-0903",
+      "status": "pending",
+      "customer": {
+        "name": "Phong",
+        "phone": "0909888777"
+      },
+      "fulfillment": "pickup",
+      "items": [
+        {
+          "itemId": "com-tam-suon",
+          "quantity": 1
+        },
+        {
+          "itemId": "tra-da",
+          "quantity": 1
+        }
+      ],
+      "createdAt": "2026-12-02T11:32:00+07:00"
+    }
+  ]
+}

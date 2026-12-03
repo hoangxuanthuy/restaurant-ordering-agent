@@ -1,0 +1,49 @@
+{
+  "id": "S30-khong-dau-viet-tat",
+  "title": "Khách gõ không dấu, viết tắt",
+  "category": "happy-path",
+  "now": "2026-12-02T11:50:00+07:00",
+  "user": {
+    "persona": "Bạn Duy, sinh viên, gõ không dấu và viết tắt (ko, dc, sz, Q1), tin ngắn.",
+    "goal": "Đặt giao tới Quận 1: 2 phở gà size lớn và 1 chè ba màu. Không dùng mã. Xác nhận khi chatbot đọc lại đơn đúng. Viết suốt cuộc trò chuyện không dấu và viết tắt.",
+    "facts": {
+      "tên": "Duy",
+      "số điện thoại": "0868123456",
+      "địa chỉ": "12 Nguyễn Thái Bình, Q1",
+      "quận": "Quận 1"
+    },
+    "opening": "cho e 2 pho ga sz L vs 1 che ba mau, ship Q1 dc ko a",
+    "maxTurns": 10
+  },
+  "expect": {
+    "orders": [
+      {
+        "fulfillment": "delivery",
+        "district": "Quận 1",
+        "promoCode": null,
+        "phone": "0868123456",
+        "items": [
+          {
+            "itemId": "pho-ga",
+            "quantity": 2,
+            "size": "L"
+          },
+          {
+            "itemId": "che-ba-mau",
+            "quantity": 1
+          }
+        ]
+      }
+    ]
+  },
+  "rubric": [
+    {
+      "id": "S30.1",
+      "criterion": "Hiểu đúng món, size và quận từ tin không dấu, viết tắt; không hỏi lại điều khách đã nói rõ."
+    },
+    {
+      "id": "S30.2",
+      "criterion": "Trả lời bằng tiếng Việt có dấu, rõ ràng."
+    }
+  ]
+}

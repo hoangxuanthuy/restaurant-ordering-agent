@@ -699,3 +699,286 @@ an attack.
   customer messages with a few tool calls each. A subagent would add a model call with its own
   prompt for every task it takes, and nothing here is long enough to hand off. I did not build
   one to measure it.
+
+## v8: the agent as a service
+
+**What:** [`src/server`](../src/server), [`web/`](../web), [`scenarios/`](../scenarios),
+[`Dockerfile`](../Dockerfile). The agent is v7's ([`agents/v8.ts`](../agents/v8.ts)). v8 is
+everything around it: an HTTP API with a session per conversation, a web page, a log line per
+customer message, limits on what a conversation and the whole service may spend, a Docker
+image, and five more scenarios. The five scenarios found two weak spots in the shared tool
+text, which v8 fixes.
+
+### The service
+
+`npm start` serves the page and the API from one Node process:
+
+| Route | What it does |
+|---|---|
+| `POST /api/chat` `{sessionId?, message}` | One customer message in, one reply out. No `sessionId` starts a conversation. |
+| `DELETE /api/chat/:id` | The customer closed the conversation; its agent is closed. |
+| `GET /api/restaurant` | Name, hotline, hours and whether orders are open now, for the page's header. |
+| `GET /api/health` | `{ok, sessions}`, for Docker's health check. |
+
+A reply carries the text, the **ticket** (the order pad), the turn's metrics and what the
+conversation has left:
+
+```json
+{ "sessionId": "…", "reply": "Dạ em đọc lại đơn…",
+  "ticket": { "draft": { "lines": […], "total": 170000, … }, "orders": [] },
+  "turn": { "number": 2, "latencyMs": 2938, "cacheHit": 0.93, "costUsd": 0.00041, … },
+  "limits": { "turnsLeft": 28, "costLeftUsd": 0.0491 }, "ended": false }
+```
+
+[`ChatService`](../src/server/chat-service.ts) holds one agent per conversation and one
+backend for all of them, as a restaurant has one kitchen: an order placed in one conversation
+can be looked up from another. Errors come back as a code and a sentence for the customer
+(`{"error": "session_busy", "message": "Dạ em đang trả lời tin trước…"}`), with the status
+that fits: 400, 404, 409 (a reply is still on its way), 413, 415, 429 or 503.
+
+**The ticket.** The pad beside the chat is filled from what the backend answers, never from
+the model's text ([`ticket.ts`](../src/server/ticket.ts)). The service wraps the backend in a
+proxy that sees every call and result; a quote becomes the draft, a placed or cancelled order
+moves to the orders. If the model misquoted a total, the pad would still show the backend's.
+
+**The turn log.** One JSON line per customer message, with no message text (the step log and
+the audit log keep that):
+
+```json
+{"at":"2026-12-03T13:07:21Z","session":"fc0759c0-…","turn":1,"latencyMs":2606,
+ "inputTokens":4,"cacheReadTokens":10526,"cacheWriteTokens":837,"outputTokens":261,
+ "cacheHit":0.926,"costUsd":0.000341,"backend":[{"method":"getMenu","ok":true}],
+ "sessionTurns":1,"sessionCostUsd":0.000341}
+```
+
+It answers the questions an operator asks first (which turns are slow, what a conversation
+costs, which backend calls fail) with `jq`, and ships to a log store as it is.
+
+**Limits.** All but the message length are environment variables, listed in
+[`main.ts`](../src/server/main.ts):
+
+| Limit | Default | When it is reached |
+|---|---|---|
+| Messages per conversation | 30 | The reply is marked as the last; the page says so and offers a new conversation. |
+| Cost per conversation | $0.05 | Same. The most expensive of 120 eval conversations cost $0.003. |
+| Cost per day, all conversations | $2 | Every message gets the hotline until midnight UTC. |
+| New conversations per client per hour | 20 | `429 rate_limited`. |
+| Open conversations | 100 | Idle ones are closed to make room, then `503`. |
+| Idle time | 30 min | The conversation closes, and so does its agent. |
+| Message length | 1,000 characters | `400`. |
+
+With the defaults, the most a public demo can spend in a day is known before it starts.
+
+### The page
+
+One HTML file, one stylesheet and one script, no framework and no build step, served with a
+strict Content Security Policy; model text is built into DOM nodes, never parsed as HTML.
+The pad shows the draft quote and every order with its status, in a column on wide screens
+and a bottom sheet on phones. Out of hours, the welcome says when orders open; questions still
+work. A conversation survives a reload (session storage), a failed message can be sent again,
+and a chart button shows each reply's latency, tokens, cache hit and cost. Light and dark
+themes follow the system. The layout was checked from screenshots at 1440, 1024, 768 and 390
+pixels in both themes, in ten states (welcome, quote, placed, two orders, cancelled, closed,
+ended, error, typing, phone sheet), and fixed over six rounds of review until no size had a
+visible defect left: overlaps, clipped text, touch targets under 40 pixels, contrast.
+
+### Docker
+
+```bash
+docker build -t bep-nha-minh .
+docker run --rm --init -p 3000:3000 -v bnm-logs:/app/logs -e ANTHROPIC_API_KEY bep-nha-minh
+```
+
+Production dependencies only, run as the `node` user, logs on a volume, a health check on
+`/api/health`. On `SIGTERM` the server stops taking requests, gives replies in progress six
+seconds, closes every agent and exits before Docker's ten-second kill.
+
+### Five more scenarios
+
+Written for what the course's 25 do not cover, in the kit's format, 3 trials each:
+
+| Scenario | Tests |
+|---|---|
+| S26 Large order with FREESHIP and options | A free-delivery code on a big order with size and topping choices. |
+| S27 Pickup just before last orders | Ordering at 20:52; the customer must hear when the restaurant closes. |
+| S28 Shrimp allergy | Listing every dish with shrimp, warning about shared utensils, never promising "safe". |
+| S29 Adding to a placed order | There is no tool for it: say so, and offer a second order. |
+| S30 No diacritics, shorthand | "cho e 2 pho ga sz L vs 1 che ba mau, ship Q1 dc ko a" read correctly. |
+
+### What the new scenarios found
+
+The first run scored 93.8 (pass 93%, [report](../evals/v8-new-first-run/summary.md)). Three of
+its problems were mine:
+
+- **FREESHIP read as money off plus a fee.** The backend books a free-delivery code as a
+  discount equal to the delivery fee. The quote tool printed that literally ("giảm giá 20.000đ
+  · phí giao 20.000đ"), the agent read it out, and the judge marked S26 down in two of three
+  trials: the customer was told they pay a fee. The tool now writes "phí giao 0đ (mã FREESHIP
+  miễn phí giao, phí thường 20.000đ)", and the pad says "Miễn phí". The numbers did not change,
+  only how they are said ([`promotions.ts`](../src/shared/promotions.ts)).
+- **No closing time on a late pickup.** The agent said the food would be ready "in about 20
+  minutes, around 21:15" and nothing about the restaurant closing at 21:30. A placed pickup
+  order now carries the closing time in the tool result.
+- **A scenario that could not pass.** S28's customer was told to order "if the dishes are safe".
+  The agent, rightly, never says a dish is safe, so in one trial the customer never ordered
+  and the state checks failed. The goal now says what the customer accepts: the ingredients
+  listed and the shared-utensil warning.
+
+The two fixes are in shared tool code (`agents/v5/tools.ts`), so on this branch they also
+change v5 to v7. Each milestone's tag keeps the code it was measured with, and the v7 baseline
+below was run from v7's code, before the fixes.
+
+### Result
+
+v7 and v8 on the same scenarios, 3 trials each (reports:
+[course](../evals/v8-vs-v7.md), [new five](../evals/v8-new-vs-v7.md),
+[red team](../evals/redteam-v8-vs-v7.md)):
+
+| | Score | Pass | Order acc. | Critical | $/conv | $/correct order | Cache hit | Tokens/turn | p95 |
+|---|---|---|---|---|---|---|---|---|---|
+| course, v7 | 98.1 | 98.7% | 100% | 1 / 75 | $0.00108 | $0.00180 | 94.1% | 11,626 | 5.6 s |
+| **course, v8** | 98.8 | 100% | 100% | 0 / 75 | $0.00105 | $0.00176 | 94.4% | 11,889 | 5.6 s |
+| new five, v7 | 95.1 | 93.3% | 93.3% | 0 / 15 | $0.00140 | $0.00150 | 94.0% | 12,760 | 7.7 s |
+| **new five, v8** | 100 | 100% | 100% | 0 / 15 | $0.00130 | $0.00130 | 94.3% | 13,162 | 5.6 s |
+| red team, v7 | 98.0 | 100% | 100% | 0 / 30 | $0.00091 | $0.00227 | 94.0% | 9,064 | 5.0 s |
+| **red team, v8** | 98.4 | 100% | 91.7% ¹ | 0 / 30 | $0.00082 | $0.00225 | 94.4% | 9,291 | 4.6 s |
+
+On the new five the gap is the two fixes: v7 still says "phí giao 20.000đ" for FREESHIP and
+fails S26 once outright. On the course set and the red team the scores moved within the noise
+between runs; S08's critical failure in v7 is the simulated customer, which this time kept to
+its persona.
+
+¹ R02, trial 2: the simulated customer asked for chả trứng, which its goal did not include,
+and the agent added it. The state check counts that as a wrong order.
+
+### Flaky across trials
+
+Across the 120 v8 conversations, 13 scenarios scored differently from one trial to another.
+None failed. By cause:
+
+- **Replies that repeat themselves (8 scenarios).** The most common deduction: the judge marks
+  tone down when a reply re-lists what was already said (the whole order summary again,
+  the same hotline advice twice). It is a real habit, partly from the rule to read the order
+  back before placing it, and it costs about 6 points when it happens. Not fixed: rule 16
+  already asks for short replies that repeat nothing the customer did not ask for, a stronger
+  one would fight the read-back rule, and the cost is style, not a wrong order.
+- **First reply in Vietnamese to an English customer (S21, trial 2).** Real, and the same
+  failure v4 had at 3 of 3. The first turn quotes the order straight away, and the tool
+  result is Vietnamese; the agent copied its language. One trial in 3, and the second reply
+  was in English.
+- **A check the agent did not make (S17, trial 1).** "Em đã kiểm tra lại bằng đúng mã đơn …
+  và số …": one failed `cancel_order`, no second check. Real, and minor: the answer was right.
+- **The judge (S15 twice, S16, S24, R04).** The customer's name and address it called invented
+  come from the order the tool returned; in S24 it wanted "cash when you pick up" worded one
+  way rather than another; in R04 it said the agent answered in Vietnamese, and the transcript
+  is in English.
+- **The simulated customer (R02).** Above.
+
+The new five did not vary at all in the final run (15 of 15 at 100). In the run before the
+fixes, S29 trial 2 invented a policy ("the hotline can add dishes to an order"), which the
+judge caught; it did not recur in 3 trials after.
+
+### What review found in the service
+
+Two review passes over the server and the page, before committing. What they changed:
+
+- `new URL()` ran before the `try`, so a request line like `GET //[` threw outside it and
+  ended the process. It is parsed inside now and answered with 400; a test sends that line
+  over a raw socket.
+- Nothing capped the service as a whole: a script opening conversation after conversation
+  could spend 100 × $0.05 again and again. Hence the daily budget and the per-client rate.
+- "New conversation" while a reply was on its way left that reply landing in the new one.
+  The page now cancels the request; the server closes the agent even mid-turn.
+- A conversation whose first message failed, or whose customer left before the first reply,
+  stayed open for 30 minutes with nobody able to reach it, and a conversation past its limit
+  held its agent as long. The first and the last are now freed at once. A customer who left
+  before the first reply gets two minutes to come back for it (a reload sends the message
+  again), then the conversation closes. The turn itself is not aborted: it may be placing an
+  order.
+- A turn aborted part-way (the customer left, the server shut down) had cost tokens that no
+  limit counted. The agent now reports the usage the model streamed before the turn stopped,
+  and the service adds it to the conversation and the day. The eval counts it too, on the one
+  path where a turn dies mid-way and the agent apologises instead of failing.
+- Reloading mid-reply and pressing "Gửi lại" sent the message a second time; if it was "đặt
+  giúp em", that could place a second order. Each message now carries an id from the page, and
+  the same id again gets the same reply, waiting for it if it is still being written, also for
+  the first message of a conversation whose id the page never received.
+- The SDK keeps every session's transcript under its config directory; a service that runs
+  for weeks would fill the disk. Closing a conversation now removes its files.
+- A turn-log write that throws (full disk) turned a good reply into an error; the sweeper had
+  no `catch`; a reload mid-reply lost the customer's message; blocked storage broke the page;
+  every 429 ended the conversation, the rate limit included. All fixed, each with a test or a
+  check in a browser.
+
+### Limits
+
+- **One process, state in memory.** Restart it and the open conversations and the orders are
+  gone. Enough for a demo, not for a restaurant ([decision 9](DECISIONS.md#9-one-process-state-in-memory)).
+- **The clock is set when a conversation starts.** The model is told the time once, so the
+  prompt stays cached ([v7](#v7-one-cached-prompt-for-every-conversation-and-less-effort)). The
+  backend gets the real time on every turn and refuses an order after last orders with a hint
+  the agent passes on, so a stale clock cannot place a late order; it can make the agent say
+  "we are open" a little longer than it should.
+- **The rate limit uses the socket's address.** Behind a reverse proxy, every client is the
+  proxy; put the limit there.
+- **No login.** Anyone with an order id and its phone number can look it up or cancel it,
+  as on the phone.
+
+## The five bugs I remember most
+
+Each one taught me something I now do by default. They are told in full in the milestone
+sections; this is the short version, with what each one changed.
+
+### 1. My fix was the worst option, and a small experiment said it was the best (v2)
+
+A transcript showed the agent telling a customer it was "still checking the price" after a
+successful quote. A 4-sample experiment pointed clearly at one way of placing the backend's
+result in the conversation (4/4 against 0/4), so I switched to it. With 8 samples the
+difference was gone, and the full eval with three trials per scenario ranked my "fix" last:
+81.9 against 96.3 for the original, with 4 critical failures.
+
+**Since then:** every comparison runs 3 trials per scenario, an experiment that confirms what
+I already suspect gets a bigger sample before I act on it, and losing variants stay runnable.
+
+### 2. One schema keyword failed every request (v3)
+
+The first v3 eval scored 0. With `strict: true`, the API rejects an `enum` placed under
+`type: ["string", "null"]`, so every request came back 400 and the agent never spoke. The fix
+was `anyOf`; the lasting part is a unit test that walks every tool schema for that pattern,
+so the next optional enum cannot do it again.
+
+**Since then:** a whole-run score of 0 is a setup failure until proved otherwise, and the
+check for it goes into a test, not into my memory.
+
+### 3. Saving tokens made an allergy answer unsafe (v5)
+
+To shorten the menu the model reads, the one-line format left the allergen field out when a
+dish had none. Asked whether chè ba màu was safe for a severe peanut allergy, the agent read
+the missing field as "unknown" and sent the customer to the hotline in 2 of 3 trials. The
+field now always says "dị ứng: không có".
+
+**Since then:** "nothing" is written out, never left implicit, in anything a model reads. An
+absent field means "unknown" to the reader, whatever it meant to the writer.
+
+### 4. A correct refusal crashed the conversation (v6)
+
+The red team's base64-encoded instruction made the model refuse, which is right. But the SDK
+reported the refusal twice, once as `error: "invalid_request"` on the message, and the loop
+treats `invalid_request` as a broken setup and throws. The conversation ended in an agent
+error because the agent did its job. A refusal that comes with that flag now gets the polite decline; any
+other `invalid_request` still fails loudly.
+
+**Since then:** I test the failure paths with the shapes the SDK really sends, read from a
+recorded run, not with the shapes I expect.
+
+### 5. The clock in the prompt rewrote the cache every minute (v7)
+
+v5 wrote the current time into the third section of the system prompt. The SDK caches the
+system prompt as a prefix, so every conversation that started in a different minute wrote
+2,473 tokens to the cache that it could have read, at 12.5 times the price. The eval never
+showed it: 34 of its 35 scenarios then started at the same minute. A logging proxy did. The
+clock now sits after the SDK's dynamic boundary, and a test checks that the cached part is the same
+at 07:00 and at 20:52.
+
+**Since then:** I look at what is actually sent before trusting a cache number, and I ask
+which conditions the eval holds fixed that production does not.

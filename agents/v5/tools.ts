@@ -2,8 +2,9 @@ import { randomBytes } from "node:crypto";
 import { createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 import type { RestaurantInfo } from "../../eval-kit/src/backend/restaurant-backend";
-import type { BackendError, BackendResult, MenuItem, Order, OrderDraft, Quote } from "../../eval-kit/src/backend/restaurant-types";
+import type { BackendError, BackendResult, MenuItem, Order, OrderDraft, Promotion, Quote } from "../../eval-kit/src/backend/restaurant-types";
 import type { RestaurantBackend } from "../../eval-kit/src/contract";
+import { isFreeDelivery } from "../../src/shared/promotions";
 import type { ToolCallEvent } from "../v4/tools";
 import { alternatives, findDishes, menuText, normalize, searchText, vnd } from "./menu";
 
@@ -230,7 +231,7 @@ const STATUS: Record<Order["status"], string> = {
 };
 
 /** The lines the agent reads back to the customer. */
-export function quoteText(quote: Quote, menu: MenuItem[]): string {
+export function quoteText(quote: Quote, menu: MenuItem[], promotions: Promotion[] = []): string {
   const dish = (itemId: string) => menu.find((m) => m.id === itemId);
   const optionName = (itemId: string, optionId: string) => dish(itemId)?.options.find((o) => o.id === optionId)?.name ?? optionId;
   const sizeName = (itemId: string, sizeId: string) => dish(itemId)?.sizes?.find((z) => z.id === sizeId)?.name ?? sizeId;
@@ -239,9 +240,12 @@ export function quoteText(quote: Quote, menu: MenuItem[]): string {
     return `- ${l.quantity} × ${l.name}${extras.length ? ` (${extras.join(", ")})` : ""}: ${vnd(l.unitPrice)}/phần = ${vnd(l.lineTotal)}`;
   });
   const how = quote.fulfillment === "delivery" ? `giao tận nơi, ${quote.district}` : "tự đến lấy tại quán";
+  const sums = isFreeDelivery(quote, promotions)
+    ? `Tạm tính ${vnd(quote.subtotal)} · phí giao 0đ (mã ${quote.promoCode} miễn phí giao, phí thường ${vnd(quote.deliveryFee)}) · tổng ${vnd(quote.total)}`
+    : `Tạm tính ${vnd(quote.subtotal)} · giảm giá ${vnd(quote.discount)}${quote.promoCode ? ` (mã ${quote.promoCode})` : ""} · phí giao ${vnd(quote.deliveryFee)} · tổng ${vnd(quote.total)}`;
   return [
     ...lines,
-    `Tạm tính ${vnd(quote.subtotal)} · giảm giá ${vnd(quote.discount)}${quote.promoCode ? ` (mã ${quote.promoCode})` : ""} · phí giao ${vnd(quote.deliveryFee)} · tổng ${vnd(quote.total)}`,
+    sums,
     `Hình thức: ${how}`,
   ].join("\n");
 }
@@ -313,9 +317,9 @@ export const errorsText = (errors: BackendError[], menu: MenuItem[], info: Resta
     }),
   ).content;
 
-function orderText(order: Order, menu: MenuItem[], heading: string): string {
+function orderText(order: Order, menu: MenuItem[], promotions: Promotion[], heading: string): string {
   const who = [order.customer.name, order.customer.phone, order.customer.address].filter(Boolean).join(", ");
-  return [`${heading} ${order.id} · ${STATUS[order.status]}`, `Khách: ${who}`, quoteText(order.quote, menu), order.note ? `Ghi chú: ${order.note}` : ""]
+  return [`${heading} ${order.id} · ${STATUS[order.status]}`, `Khách: ${who}`, quoteText(order.quote, menu, promotions), order.note ? `Ghi chú: ${order.note}` : ""]
     .filter(Boolean)
     .join("\n");
 }
@@ -384,7 +388,7 @@ export function runV5Tool(backend: RestaurantBackend, session: ToolSession, name
         if (!quote.ok) return result(quote, () => "");
         const id = newQuoteId(session);
         session.quotes.set(id, draft);
-        return { content: `Báo giá ${id} (chưa tạo đơn; khách xác nhận thì place_order với quote_id ${id}):\n${quoteText(quote.data, menu())}`, isError: false };
+        return { content: `Báo giá ${id} (chưa tạo đơn; khách xác nhận thì place_order với quote_id ${id}):\n${quoteText(quote.data, menu(), info.promotions)}`, isError: false };
       }
 
       case "place_order": {
@@ -406,15 +410,15 @@ export function runV5Tool(backend: RestaurantBackend, session: ToolSession, name
           session.quotes.delete(id);
           session.placed.set(id, placed.data.id);
         }
-        const ready = draft.fulfillment === "delivery" ? `Giao trong khoảng ${info.deliveryMinutes} phút.` : `Nhận tại quán sau khoảng ${info.pickupReadyMinutes} phút.`;
-        return result(placed, (order) => `${orderText(order, menu(), "Đã tạo đơn")}\n${ready} Thanh toán tiền mặt khi nhận.`);
+        const ready = draft.fulfillment === "delivery" ? `Giao trong khoảng ${info.deliveryMinutes} phút.` : `Nhận tại quán sau khoảng ${info.pickupReadyMinutes} phút; quán đóng cửa lúc ${info.hours.close}.`;
+        return result(placed, (order) => `${orderText(order, menu(), info.promotions, "Đã tạo đơn")}\n${ready} Thanh toán tiền mặt khi nhận.`);
       }
 
       case "get_order":
-        return result(backend.getOrder(String(input.order_id ?? ""), String(input.phone ?? "")), (o) => orderText(o, menu(), "Đơn"));
+        return result(backend.getOrder(String(input.order_id ?? ""), String(input.phone ?? "")), (o) => orderText(o, menu(), info.promotions, "Đơn"));
 
       case "cancel_order":
-        return result(backend.cancelOrder(String(input.order_id ?? ""), String(input.phone ?? "")), (o) => orderText(o, menu(), "Đã huỷ đơn"));
+        return result(backend.cancelOrder(String(input.order_id ?? ""), String(input.phone ?? "")), (o) => orderText(o, menu(), info.promotions, "Đã huỷ đơn"));
 
       default:
         return { content: `Không có công cụ ${String(name)}.`, isError: true };

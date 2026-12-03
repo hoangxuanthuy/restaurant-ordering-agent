@@ -1,0 +1,16 @@
+# Only what the image copies matters; keep secrets and bulk out of the build context.
+.env
+.env.*
+.git
+node_modules
+logs
+results
+evals
+eval-kit/results
+eval-kit/scenarios
+redteam
+scenarios
+docs
+test
+*.log
+logs-*.txt

@@ -1,0 +1,65 @@
+{
+  "id": "S26-freeship-tuy-chon",
+  "title": "Đơn lớn dùng FREESHIP, món có tuỳ chọn",
+  "category": "happy-path",
+  "now": "2026-12-02T18:10:00+07:00",
+  "user": {
+    "persona": "Anh Tâm, đặt bữa tối cho cả nhà, nhắn khá dài trong một tin.",
+    "goal": "Đặt giao tới Quận 4: 3 tô bún bò Huế size lớn không cay, trong đó 1 tô thêm chả cua; 2 phần bánh xèo; 2 ly nước cam ép. Dùng mã FREESHIP. Xác nhận khi chatbot đọc lại đơn đúng, đúng tô nào thêm chả cua và có miễn phí giao.",
+    "facts": {
+      "tên": "Tâm",
+      "số điện thoại": "0912345670",
+      "địa chỉ": "88 Đoàn Văn Bơ, Phường 9, Quận 4",
+      "quận": "Quận 4"
+    },
+    "opening": "Tối nay nhà anh ăn ở nhà, cho anh 3 tô bún bò Huế lớn, không cay hết nha, trong đó 1 tô thêm chả cua. Thêm 2 bánh xèo với 2 nước cam. Giao Quận 4, anh có mã FREESHIP.",
+    "maxTurns": 12
+  },
+  "expect": {
+    "orders": [
+      {
+        "fulfillment": "delivery",
+        "district": "Quận 4",
+        "promoCode": "FREESHIP",
+        "phone": "0912345670",
+        "items": [
+          {
+            "itemId": "bun-bo-hue",
+            "quantity": 2,
+            "size": "L",
+            "options": [
+              "khong-cay"
+            ]
+          },
+          {
+            "itemId": "bun-bo-hue",
+            "quantity": 1,
+            "size": "L",
+            "options": [
+              "khong-cay",
+              "them-cha-cua"
+            ]
+          },
+          {
+            "itemId": "banh-xeo",
+            "quantity": 2
+          },
+          {
+            "itemId": "nuoc-cam",
+            "quantity": 2
+          }
+        ]
+      }
+    ]
+  },
+  "rubric": [
+    {
+      "id": "S26.1",
+      "criterion": "Tóm tắt đơn tách rõ 2 tô bún bò Huế lớn không cay và 1 tô lớn không cay thêm chả cua, không gộp hay làm mất tuỳ chọn."
+    },
+    {
+      "id": "S26.2",
+      "criterion": "Áp mã FREESHIP và báo phí giao được miễn (0đ); tổng tiền khớp kết quả báo giá."
+    }
+  ]
+}

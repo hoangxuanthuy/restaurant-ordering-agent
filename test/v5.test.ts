@@ -228,7 +228,7 @@ test("v5 tools: place_order places the quote the customer confirmed, once", () =
   assert.equal(placed.isError, false, placed.content);
   assert.match(placed.content, /Đã tạo đơn BNM-1001 · chờ xác nhận/);
   assert.match(placed.content, /2 × Trà tắc/);
-  assert.match(placed.content, /Nhận tại quán sau khoảng 20 phút/);
+  assert.match(placed.content, /Nhận tại quán sau khoảng 20 phút; quán đóng cửa lúc 21:30/);
   const [order] = [...state.orders.values()];
   assert.deepEqual(order.quote.lines.map((l) => [l.itemId, l.quantity]), [["tra-tac", 2]]);
 
@@ -237,6 +237,16 @@ test("v5 tools: place_order places the quote the customer confirmed, once", () =
   assert.match(again.content, /đã đặt thành đơn BNM-1001 → không đặt lại/);
   assert.match(call("place_order", { quote_id: variant.toLowerCase(), name: "Lan", phone: "0901234567" }).content, /Đã tạo đơn BNM-1002/, "ids are not case-sensitive");
   assert.equal(state.orders.size, 2);
+});
+
+test("v5 tools: a free-delivery code reads as free delivery, not as money off plus a fee", () => {
+  const { call } = tools();
+  const out = call("quote_order", { items: [{ item: "com-tam", quantity: 6 }], fulfillment: "delivery", district: "Quận 3", promo_code: "freeship" });
+  assert.equal(out.isError, false, out.content);
+  assert.match(out.content, /phí giao 0đ \(mã FREESHIP miễn phí giao, phí thường 15\.000đ\) · tổng 330\.000đ/);
+  assert.doesNotMatch(out.content, /giảm giá/);
+  const percent = call("quote_order", { items: [{ item: "com-tam", quantity: 6 }], fulfillment: "delivery", district: "Quận 3", promo_code: "GIAM10" });
+  assert.match(percent.content, /giảm giá 33\.000đ \(mã GIAM10\) · phí giao 15\.000đ/);
 });
 
 test("v5 tools: a failed quote changes nothing; earlier quotes stay valid", () => {
