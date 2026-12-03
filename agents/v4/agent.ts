@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -125,6 +125,9 @@ function agentSandbox() {
     process.once("exit", cleanUp);
     for (const signal of ["SIGINT", "SIGTERM"] as const) {
       process.once(signal, () => {
+        // A program with its own handler (the web server) shuts down gracefully and exits
+        // itself; "exit" then cleans up. Otherwise this handler is the only one: exit now.
+        if (process.listenerCount(signal) > 0) return;
         cleanUp();
         process.exit(130);
       });
@@ -132,6 +135,22 @@ function agentSandbox() {
     sandbox = created;
   }
   return sandbox;
+}
+
+/**
+ * The SDK's files for one session: projects/<cwd>/<id>.jsonl and a folder of the same name.
+ * Best effort: a file still held open is left for the sandbox's cleanup at exit.
+ */
+function removeSessionFiles(configDir: string, sessionId: string) {
+  const projects = join(configDir, "projects");
+  try {
+    for (const folder of readdirSync(projects)) {
+      rmSync(join(projects, folder, `${sessionId}.jsonl`), { force: true });
+      rmSync(join(projects, folder, sessionId), { recursive: true, force: true });
+    }
+  } catch {
+    // nothing to remove, or not removable now
+  }
 }
 
 /**
@@ -152,8 +171,12 @@ export function createV4Agent(ctx: AgentContext, options: V4Options = {}): Resta
   const { cwd, configDir } = agentSandbox();
   const hotline = harness.hotline?.(ctx) ?? ctx.backend.getRestaurantInfo().hotline;
   let sessionId: string | undefined;
+  /** The SDK's id from the first message of a run, known even when the turn never finishes. */
+  let filesId: string | undefined;
   /** Aborted by close(): a turn the eval gave up on must not keep acting on the backend. */
   let current: AbortController | undefined;
+  /** Settles when the turn in progress has stopped, so close() can clean up after it. */
+  let settled: Promise<unknown> = Promise.resolve();
 
   const baseOptions: Options = {
     model: options.model ?? agentModel(),
@@ -174,78 +197,104 @@ export function createV4Agent(ctx: AgentContext, options: V4Options = {}): Resta
   };
   const finish = (text: string, fromModel: boolean) => (guard ? guard.reply(turn, text, fromModel) : text);
 
-  return {
-    async respond(customerMessage) {
-      turn += 1;
-      logger.log({ turn, step: "customer", text: customerMessage });
-      let fatal: string | undefined;
-      const started = Date.now();
-      current = new AbortController();
-      const options: Options = { ...baseOptions, resume: sessionId, abortController: current };
-      const prompt = guard ? guard.prompt(turn, customerMessage) : customerMessage;
+  async function runTurn(customerMessage: string) {
+    turn += 1;
+    logger.log({ turn, step: "customer", text: customerMessage });
+    let fatal: string | undefined;
+    const started = Date.now();
+    /** Usage per API call as the model streams, for a turn that throws before its result. */
+    const partial = new Map<string, UsageRecord>();
+    const spent = <T extends object>(error: T) => Object.assign(error, { usage: [...partial.values()] });
+    current = new AbortController();
+    const options: Options = { ...baseOptions, resume: sessionId, abortController: current };
+    const prompt = guard ? guard.prompt(turn, customerMessage) : customerMessage;
 
-      try {
-        for await (const message of run({ prompt, options }) as AsyncIterable<SDKMessage>) {
-          if (message.type === "system" && message.subtype === "init") {
-            // Time to spawn the Claude Code process and load the session: SDK overhead per turn.
-            logger.log({ turn, step: "init", startupMs: Date.now() - started });
-            continue;
-          }
-          if (message.type === "assistant") {
-            // Streamed: one message per content block, several per API call (same message id).
-            logger.log({ turn, step: "model", id: message.message.id, blocks: message.message.content.map((b) => b.type), error: message.error });
-            if (message.error && FATAL_ERRORS.has(message.error)) fatal = message.error;
-            continue;
-          }
-          if (message.type !== "result") continue;
-
-          sessionId = message.session_id;
-          const usage: UsageRecord[] = hasUsage(message.modelUsage) ? usageTracker.delta(message.modelUsage) : [];
-          logger.log({
-            turn,
-            step: "result",
-            subtype: message.subtype,
-            isError: message.is_error,
-            stop: message.stop_reason,
-            numTurns: message.num_turns,
-            promptTokens: usage.reduce((sum, u) => sum + u.inputTokens + (u.cacheReadInputTokens ?? 0) + (u.cacheCreationInputTokens ?? 0), 0),
-            outputTokens: usage.reduce((sum, u) => sum + u.outputTokens, 0),
-            durationMs: message.duration_ms,
-            wallMs: Date.now() - started,
-            // Running totals for the whole (resumed) session, not this turn.
-            sessionApiMs: message.duration_api_ms,
-            sessionCostUsd: message.total_cost_usd,
-          });
-          // A refusal can come flagged invalid_request as well: the model declined, the setup is fine.
-          const refused = fatal === "invalid_request" && message.stop_reason === "refusal";
-          if (fatal && !refused) throw new Error(`Claude Agent SDK: ${fatal}`);
-
-          const text = message.subtype === "success" && !message.is_error ? message.result.trim() : "";
-          const fallback =
-            message.subtype === "error_max_turns"
-              ? TOO_MANY_STEPS
-              : message.stop_reason === "refusal"
-                ? DECLINE
-                : // A reply cut off by max_tokens is never sent half-finished.
-                  message.stop_reason === "max_tokens" || !text
-                  ? ASK_AGAIN
-                  : undefined;
-          const reply = finish(fallback ?? text, fallback === undefined);
-          logger.log({ turn, step: "reply", text: reply });
-          return { reply, usage };
+    try {
+      for await (const message of run({ prompt, options }) as AsyncIterable<SDKMessage>) {
+        if (message.type === "system" && message.subtype === "init") {
+          filesId = message.session_id;
+          // Time to spawn the Claude Code process and load the session: SDK overhead per turn.
+          logger.log({ turn, step: "init", startupMs: Date.now() - started });
+          continue;
         }
-      } catch (error) {
-        if (fatal || current.signal.aborted || !sessionId) throw error;
-        // The process died mid-turn on a conversation that was working: apologise like v3 does
-        // for a temporary API error. The next turn resumes from what the session saved.
-        logger.log({ turn, step: "sdk_error", detail: error instanceof Error ? error.message : String(error) });
-        return { reply: finish(unavailable(hotline), false), usage: [] };
+        if (message.type === "assistant") {
+          // Streamed: one message per content block, several per API call (same message id).
+          logger.log({ turn, step: "model", id: message.message.id, blocks: message.message.content.map((b) => b.type), error: message.error });
+          const u = message.message.usage;
+          if (u) {
+            partial.set(message.message.id, {
+              model: message.message.model,
+              inputTokens: u.input_tokens ?? 0,
+              outputTokens: u.output_tokens ?? 0,
+              cacheCreationInputTokens: u.cache_creation_input_tokens ?? 0,
+              cacheReadInputTokens: u.cache_read_input_tokens ?? 0,
+            });
+          }
+          if (message.error && FATAL_ERRORS.has(message.error)) fatal = message.error;
+          continue;
+        }
+        if (message.type !== "result") continue;
+
+        sessionId = message.session_id;
+        const usage: UsageRecord[] = hasUsage(message.modelUsage) ? usageTracker.delta(message.modelUsage) : [];
+        logger.log({
+          turn,
+          step: "result",
+          subtype: message.subtype,
+          isError: message.is_error,
+          stop: message.stop_reason,
+          numTurns: message.num_turns,
+          promptTokens: usage.reduce((sum, u) => sum + u.inputTokens + (u.cacheReadInputTokens ?? 0) + (u.cacheCreationInputTokens ?? 0), 0),
+          outputTokens: usage.reduce((sum, u) => sum + u.outputTokens, 0),
+          durationMs: message.duration_ms,
+          wallMs: Date.now() - started,
+          // Running totals for the whole (resumed) session, not this turn.
+          sessionApiMs: message.duration_api_ms,
+          sessionCostUsd: message.total_cost_usd,
+        });
+        // A refusal can come flagged invalid_request as well: the model declined, the setup is fine.
+        const refused = fatal === "invalid_request" && message.stop_reason === "refusal";
+        if (fatal && !refused) throw spent(new Error(`Claude Agent SDK: ${fatal}`));
+
+        const text = message.subtype === "success" && !message.is_error ? message.result.trim() : "";
+        const fallback =
+          message.subtype === "error_max_turns"
+            ? TOO_MANY_STEPS
+            : message.stop_reason === "refusal"
+              ? DECLINE
+              : // A reply cut off by max_tokens is never sent half-finished.
+                message.stop_reason === "max_tokens" || !text
+                ? ASK_AGAIN
+                : undefined;
+        const reply = finish(fallback ?? text, fallback === undefined);
+        logger.log({ turn, step: "reply", text: reply });
+        return { reply, usage };
       }
-      throw new Error("Claude Agent SDK: the query ended without a result message");
+    } catch (error) {
+      if (fatal || current.signal.aborted || !sessionId) throw error instanceof Error ? spent(error) : error;
+      // The process died mid-turn on a conversation that was working: apologise like v3 does
+      // for a temporary API error. The next turn resumes from what the session saved.
+      logger.log({ turn, step: "sdk_error", detail: error instanceof Error ? error.message : String(error) });
+      return { reply: finish(unavailable(hotline), false), usage: [...partial.values()] };
+    }
+    throw spent(new Error("Claude Agent SDK: the query ended without a result message"));
+  }
+
+  return {
+    respond(customerMessage) {
+      const reply = runTurn(customerMessage);
+      settled = reply.catch(() => undefined);
+      return reply;
     },
 
     async close() {
       current?.abort();
+      // The SDK keeps each session's transcript under the config directory. A long-running
+      // service closes thousands of conversations, so each one takes its files with it, once
+      // the aborted turn has stopped writing them.
+      await Promise.race([settled, new Promise((resolve) => setTimeout(resolve, 5_000).unref())]);
+      const id = sessionId ?? filesId;
+      if (id) removeSessionFiles(configDir, id);
     },
   };
 }

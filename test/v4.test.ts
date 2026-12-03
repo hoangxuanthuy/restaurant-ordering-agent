@@ -175,6 +175,22 @@ test("v4: a process crash mid-conversation apologises with the hotline; on the f
   await assert.rejects(createV4Agent(makeContext(), { query: broken }).respond("1"), /ENOENT/);
 });
 
+test("v4: a turn that fails after the model answered still reports what the model used", async () => {
+  const streamed = {
+    type: "assistant",
+    message: { id: "m1", model: "claude-haiku-5-5", content: [], usage: { input_tokens: 3, output_tokens: 40, cache_creation_input_tokens: 500, cache_read_input_tokens: 4_000 } },
+  } as unknown as SDKMessage;
+  const run = (() =>
+    (async function* () {
+      yield streamed;
+      throw new Error("The operation was aborted");
+    })()) as unknown as QueryFn;
+  await assert.rejects(createV4Agent(makeContext(), { query: run }).respond("1"), (error: Error & { usage?: { outputTokens: number; cacheReadInputTokens?: number }[] }) => {
+    assert.deepEqual(error.usage?.map((u) => [u.outputTokens, u.cacheReadInputTokens]), [[40, 4_000]]);
+    return true;
+  });
+});
+
 test("v4: close() aborts the turn in flight, so it cannot act after the eval gave up", async () => {
   const { run, calls } = fakeQuery([[result({ result: "Dạ" })]]);
   const agent = createV4Agent(makeContext(), { query: run });
