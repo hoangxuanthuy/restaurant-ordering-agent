@@ -13,11 +13,12 @@ export interface MessagesClient {
 let shared: Anthropic | undefined;
 
 /**
- * One client per process. The SDK already retries 408/409/429/5xx and connection errors with
- * exponential backoff (honouring `retry-after`); we raise the retry budget from 2 to 4 and
- * cap a single attempt at 60 s so one stuck request cannot eat the 180 s turn budget.
+ * One client per process. The SDK already retries 408/409/429/5xx, timeouts and connection
+ * errors with exponential backoff (honouring `retry-after`). 40 s per attempt and 3 retries
+ * keep one call that keeps timing out at about 160 s, under the eval's 180 s per turn. A turn
+ * that makes several calls can still run over; the eval then records it as an agent error.
  */
 export function defaultClient(): Anthropic {
-  shared ??= new Anthropic({ maxRetries: 4, timeout: 60_000 });
+  shared ??= new Anthropic({ maxRetries: 3, timeout: 40_000 });
   return shared;
 }

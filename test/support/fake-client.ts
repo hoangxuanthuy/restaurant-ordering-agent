@@ -18,7 +18,8 @@ export class FakeClient implements MessagesClient {
 
   messages = {
     create: async (params: Anthropic.MessageCreateParamsNonStreaming): Promise<Anthropic.Message> => {
-      this.requests.push(structuredClone(params));
+      // JSON round-trip: snapshots the request exactly as it would go over the wire.
+      this.requests.push(JSON.parse(JSON.stringify(params)));
       const step = this.#steps.shift();
       if (step === undefined) throw new Error("FakeClient: no scripted response left");
       if (step instanceof Error) throw step;
@@ -64,4 +65,9 @@ export function thinking(): Anthropic.ContentBlock {
 
 export function toolUse(name: string, input: unknown, id = `toolu_${++counter}`): Anthropic.ToolUseBlock {
   return { type: "tool_use", id, name, input } as Anthropic.ToolUseBlock;
+}
+
+/** A structured-output response whose text block is the given JSON. */
+export function json(value: unknown, options: Parameters<typeof message>[1] = {}): Anthropic.Message {
+  return message([text(JSON.stringify(value))], options);
 }
