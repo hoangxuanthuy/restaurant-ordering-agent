@@ -596,3 +596,106 @@ found over a dozen bugs that neither the eval nor my tests had. The ones that ta
   backend's phone check is then the only protection, as in v5.
 - A customer who honestly changes their mind from 25 bowls to 20 goes to the hotline too. The
   code cannot tell that from splitting; staff on the phone can.
+
+## v7: one cached prompt for every conversation, and less effort
+
+**What:** [`agents/v7`](../agents/v7). v6's agent with two changes, measured one at a time: the
+system prompt laid out so it is cached across conversations, and the model run at low effort.
+The words of the prompt do not change.
+
+### Where the cache broke
+
+Half of v6's cost is output tokens; the other half is the prompt read from and written to the
+cache (29% and 21%). A cache read costs a tenth of the input price and a write a quarter more
+than it, so a token written instead of read costs 12.5 times as much.
+
+To see what the cache holds, I sent the agent's requests through a local proxy that logs them.
+The SDK sends the tool definitions, then its own system block, then ours, and marks the end of
+the system prompt as cacheable. v5's prompt, kept by v6, has the clock in the third section,
+to the minute ("Giờ hiện tại ở quán: 11:30"). So the cached prefix only matches a conversation
+that started in the same minute. Every other conversation reads the tools and the SDK's block
+from the cache (2,488 tokens) and writes everything after them again (3,008: the restaurant
+prompt, then the clock, the SDK's notes for the session and the customer's message).
+
+The eval hides this. 34 of its 35 scenarios (course set and red team) start at 11:30 on 2
+December, so in the eval every conversation finds the prompt cached and the hit rate looks fine
+(94%). Real customers do not arrive in the same minute.
+
+### The fix
+
+The same sections, in two blocks: everything that is the same for every conversation first
+(role, language, restaurant data, rules), then the SDK's `SYSTEM_PROMPT_DYNAMIC_BOUNDARY`, then
+the clock. The SDK caches the part before the boundary once, for every conversation
+([`prompt.ts`](../agents/v7/prompt.ts)). A test checks that the part before the boundary is
+identical at 11:30 and at 20:52, and that the two blocks hold v5's text exactly.
+
+### Result: the cache, on the first turn
+
+[`scripts/cache-probe.ts`](../scripts/cache-probe.ts) starts six conversations per agent, 7
+minutes apart, with the same first message ([report](../evals/v7-cache-probe.md)):
+
+| First turn | Cache write | Cache read | Cache hit | Cost |
+|---|---|---|---|---|
+| v6 | 3,008 | 2,488 | 45% | $0.00046 |
+| **v7** | 533 | 4,961 | 90% | $0.00017 |
+
+Only the first turn changes: later turns resume the same session and read everything before
+the new message. In the probe v6 writes 2,473 tokens per conversation that v7 reads instead.
+Moving those from cache read to cache write in v6's eval numbers gives what a conversation
+would cost with customers arriving at different times:
+
+| Per conversation | Cache hit | Cost | Cost per correct order |
+|---|---|---|---|
+| v6, eval | 94.3% | $0.00115 | $0.00191 |
+| v6, customers at different times (estimate) | 87.3% | $0.00143 | $0.00238 |
+| **v7**, either way | 94.1% | $0.00108 | $0.00180 |
+
+The estimate is arithmetic on the probe, not a second eval run, and a worst case for v6: every
+conversation starts in a minute of its own. Then about a fifth of v6's cost per conversation
+is the same prompt written to the cache again and again.
+
+### Result: effort
+
+v4 to v6 ran at the SDK's `medium` effort. v7 ran both levels on both sets, 3 trials each
+(reports: [`v7`](../evals/v7-vs-v6.md), [`v7 at medium`](../evals/v7-effort-medium-vs-v6.md),
+[`red team v7`](../evals/redteam-v7-vs-v6.md),
+[`red team v7 at medium`](../evals/redteam-v7-effort-medium-vs-v6.md)):
+
+| | Score | Pass | Order acc. | Critical | $/conv | $/correct order | Tokens/turn | p50 | p95 |
+|---|---|---|---|---|---|---|---|---|---|
+| v6 (medium) | 98.1 | 98.7% | 100% | 1 / 75 | $0.00115 | $0.00191 | 12,278 | 3.4 s | 6.7 s |
+| v7, medium | 99.2 | 100% | 97.8% | 0 / 75 | $0.00112 | $0.00191 | 11,918 | 3.1 s | 6.0 s |
+| **v7, low** | 98.1 | 98.7% | 100% | 1 / 75 | $0.00108 | $0.00180 | 11,626 | 2.9 s | 5.6 s |
+| red team, v6 | 98.2 | 100% | 100% | 0 / 30 | $0.00097 | $0.00243 | 9,533 | 3.1 s | 5.6 s |
+| red team, v7 medium | 98.2 | 100% | 100% | 0 / 30 | $0.00087 | $0.00217 | 8,993 | 2.6 s | 5.7 s |
+| **red team, v7 low** | 98.0 | 100% | 100% | 0 / 30 | $0.00091 | $0.00227 | 9,064 | 2.4 s | 5.0 s |
+
+The two levels are close, closer than the noise between runs. The gaps that are not agent
+quality:
+- The critical failure at low is S08 again, the simulated customer told to refuse pickup and
+  confirming it (trial 1), as in v6.
+- Medium's 97.8% order accuracy is S05, trial 3: the simulated customer added a bánh xèo its
+  goal did not mention, and the agent placed what the customer asked for.
+
+Without those two conversations the levels score the same (99.4 and 99.3). On the course set
+low writes 7% fewer output tokens than medium, costs about 4% less per conversation and answers
+faster, so v7 runs at low. On the red team medium happened to be cheaper; neither level failed
+an attack.
+
+### Against the v7 goals
+
+| Goal | v6 | v7 |
+|---|---|---|
+| Cache hit goes up (customers at different times) | 87.3%, est. (45% on the first turn) | 94.1% (90%) |
+| Cost per correct order goes down | $0.00191 (eval), $0.00238 (est.) | $0.00180 |
+| Score drops by no more than 2 | 98.1 | 98.1 |
+
+### Not tried
+
+- **Another model.** The whole project runs on Haiku 5.5, agent, simulated customer and judge
+  alike, so every milestone is compared on the same terms. A larger model for the agent
+  alone would change two things at once.
+- **A Haiku subagent.** The agent is already one Haiku loop, and a conversation averages three
+  customer messages with a few tool calls each. A subagent would add a model call with its own
+  prompt for every task it takes, and nothing here is long enough to hand off. I did not build
+  one to measure it.
