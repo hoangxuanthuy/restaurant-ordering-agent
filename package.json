@@ -11,6 +11,7 @@
     "eval": "node --env-file-if-exists=.env --import tsx eval-kit/src/cli/run-eval-cli.ts",
     "chat": "node --env-file-if-exists=.env --import tsx eval-kit/src/cli/chat-cli.ts",
     "compare": "tsx eval-kit/src/cli/compare-reports-cli.ts",
+    "audit:verify": "tsx scripts/verify-audit.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test eval-kit/test/*.test.ts test/*.test.ts",
     "test:kit": "node --import tsx --test eval-kit/test/*.test.ts"

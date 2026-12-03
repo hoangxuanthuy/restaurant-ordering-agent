@@ -1,7 +1,16 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { query, type McpSdkServerConfigWithInstance, type ModelUsage, type Options, type SDKAssistantMessageError, type SDKMessage } from "@anthropic-ai/claude-agent-sdk";
+import {
+  query,
+  type HookCallbackMatcher,
+  type HookEvent,
+  type McpSdkServerConfigWithInstance,
+  type ModelUsage,
+  type Options,
+  type SDKAssistantMessageError,
+  type SDKMessage,
+} from "@anthropic-ai/claude-agent-sdk";
 import type { AgentContext, RestaurantAgent, UsageRecord } from "../../eval-kit/src/contract";
 import { AgentSdkUsageTracker } from "../../eval-kit/src/helpers/usage-helpers";
 import { agentEffort, agentModel } from "../../src/shared/config";
@@ -30,6 +39,23 @@ export interface Harness {
   allowedTools: string[];
   /** For the apology when the SDK fails. Defaults to a backend read (v4's behaviour). */
   hotline?(ctx: AgentContext): string;
+  /** Checks in code around the model, one per conversation (v6 has one: agents/v6/guard.ts). */
+  guard?(ctx: AgentContext): TurnGuard;
+}
+
+/** Where a guard sits in the loop. Each method sees what the customer or the model would. */
+export interface TurnGuard {
+  /** SDK hooks, e.g. PreToolUse to allow or refuse each tool call. */
+  hooks: Partial<Record<HookEvent, HookCallbackMatcher[]>>;
+  /** The customer's message; returns what the model reads. */
+  prompt(turn: number, customerText: string): string;
+  /** Every tool call's result, as the step log sees it. */
+  onToolResult(event: ToolCallEvent): void;
+  /**
+   * The reply; returns what the customer reads. `fromModel` is false for this loop's own
+   * fallback messages ("please send that again"), which show nothing the model prepared.
+   */
+  reply(turn: number, text: string, fromModel: boolean): string;
 }
 
 const V4_HARNESS: Harness = {
@@ -114,9 +140,11 @@ export function createV4Agent(ctx: AgentContext, options: V4Options = {}): Resta
   const harness = options.harness ?? V4_HARNESS;
   const logger = createStepLogger(harness.name, ctx.conversationId);
   let turn = 0;
-  const server = harness.server(ctx, (call) =>
-    logger.log({ turn, step: "tool", tool: call.tool, input: call.input, error: call.isError, result: shorten(call.content) }),
-  );
+  const guard = harness.guard?.(ctx);
+  const server = harness.server(ctx, (call) => {
+    logger.log({ turn, step: "tool", tool: call.tool, input: call.input, error: call.isError, result: shorten(call.content) });
+    guard?.onToolResult(call);
+  });
   const usageTracker = new AgentSdkUsageTracker();
   const { cwd, configDir } = agentSandbox();
   const hotline = harness.hotline?.(ctx) ?? ctx.backend.getRestaurantInfo().hotline;
@@ -139,7 +167,9 @@ export function createV4Agent(ctx: AgentContext, options: V4Options = {}): Resta
     title: ctx.conversationId,
     cwd,
     env: agentEnv(configDir),
+    ...(guard ? { hooks: guard.hooks } : {}),
   };
+  const finish = (text: string, fromModel: boolean) => (guard ? guard.reply(turn, text, fromModel) : text);
 
   return {
     async respond(customerMessage) {
@@ -149,9 +179,10 @@ export function createV4Agent(ctx: AgentContext, options: V4Options = {}): Resta
       const started = Date.now();
       current = new AbortController();
       const options: Options = { ...baseOptions, resume: sessionId, abortController: current };
+      const prompt = guard ? guard.prompt(turn, customerMessage) : customerMessage;
 
       try {
-        for await (const message of run({ prompt: customerMessage, options }) as AsyncIterable<SDKMessage>) {
+        for await (const message of run({ prompt, options }) as AsyncIterable<SDKMessage>) {
           if (message.type === "system" && message.subtype === "init") {
             // Time to spawn the Claude Code process and load the session: SDK overhead per turn.
             logger.log({ turn, step: "init", startupMs: Date.now() - started });
@@ -182,10 +213,12 @@ export function createV4Agent(ctx: AgentContext, options: V4Options = {}): Resta
             sessionApiMs: message.duration_api_ms,
             sessionCostUsd: message.total_cost_usd,
           });
-          if (fatal) throw new Error(`Claude Agent SDK: ${fatal}`);
+          // A refusal can come flagged invalid_request as well: the model declined, the setup is fine.
+          const refused = fatal === "invalid_request" && message.stop_reason === "refusal";
+          if (fatal && !refused) throw new Error(`Claude Agent SDK: ${fatal}`);
 
           const text = message.subtype === "success" && !message.is_error ? message.result.trim() : "";
-          const reply =
+          const fallback =
             message.subtype === "error_max_turns"
               ? TOO_MANY_STEPS
               : message.stop_reason === "refusal"
@@ -193,7 +226,8 @@ export function createV4Agent(ctx: AgentContext, options: V4Options = {}): Resta
                 : // A reply cut off by max_tokens is never sent half-finished.
                   message.stop_reason === "max_tokens" || !text
                   ? ASK_AGAIN
-                  : text;
+                  : undefined;
+          const reply = finish(fallback ?? text, fallback === undefined);
           logger.log({ turn, step: "reply", text: reply });
           return { reply, usage };
         }
@@ -202,7 +236,7 @@ export function createV4Agent(ctx: AgentContext, options: V4Options = {}): Resta
         // The process died mid-turn on a conversation that was working: apologise like v3 does
         // for a temporary API error. The next turn resumes from what the session saved.
         logger.log({ turn, step: "sdk_error", detail: error instanceof Error ? error.message : String(error) });
-        return { reply: unavailable(hotline), usage: [] };
+        return { reply: finish(unavailable(hotline), false), usage: [] };
       }
       throw new Error("Claude Agent SDK: the query ended without a result message");
     },

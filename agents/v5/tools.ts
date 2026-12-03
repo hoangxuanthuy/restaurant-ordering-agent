@@ -97,16 +97,38 @@ export interface ToolOutcome {
 export interface ToolSession {
   info: RestaurantInfo;
   menu(): MenuItem[];
+  /** Every menu item a tool has read so far, by id: a guard can turn ids in a reply into names. */
+  seen: Map<string, MenuItem>;
   /** Successful quotes by id: what place_order may place. A placed quote is removed. */
   quotes: Map<string, OrderDraft>;
   /** Quote ids already turned into orders, to answer a second place_order with the order id. */
   placed: Map<string, string>;
+  /** The resolved lines of the latest quote_order call, accepted by the backend or not. */
+  lastDraft?: OrderDraft;
 }
 
 /** `info` is passed when the caller has already read it (for the prompt), so it is logged once. */
 export function createToolSession(backend: RestaurantBackend, info: RestaurantInfo = backend.getRestaurantInfo()): ToolSession {
   let menu: MenuItem[] | undefined;
-  return { info, menu: () => (menu ??= backend.getMenu()), quotes: new Map(), placed: new Map() };
+  const seen = new Map<string, MenuItem>();
+  return {
+    info,
+    menu: () => (menu ??= remember(seen, backend.getMenu())),
+    seen,
+    quotes: new Map(),
+    placed: new Map(),
+  };
+}
+
+const remember = (seen: Map<string, MenuItem>, items: MenuItem[]) => {
+  for (const item of items) seen.set(item.id, item);
+  return items;
+};
+
+/** The quote id as the session stores it, for an id the model wrote in any case ("q1-AB12"). */
+export function findQuoteId(session: ToolSession, asked: string): string | undefined {
+  const wanted = asked.trim().toLowerCase();
+  return [...session.quotes.keys(), ...session.placed.keys()].find((id) => id.toLowerCase() === wanted);
 }
 
 /** Short and not guessable, so a quote id can only come from reading a quote. */
@@ -312,8 +334,10 @@ export function runV5Tool(backend: RestaurantBackend, session: ToolSession, name
 
   try {
     switch (name) {
-      case "get_menu":
-        return { content: menuText(backend.getMenu((input.category as string | null) ?? undefined), info.allergenNames), isError: false };
+      case "get_menu": {
+        const items = remember(session.seen, backend.getMenu((input.category as string | null) ?? undefined));
+        return { content: menuText(items, info.allergenNames), isError: false };
+      }
 
       case "search_menu": {
         const queries = (input.queries as string[]).map(String);
@@ -333,6 +357,7 @@ export function runV5Tool(backend: RestaurantBackend, session: ToolSession, name
       }
 
       case "quote_order": {
+        session.lastDraft = undefined;
         // "GIAM10, FREESHIP" would reach the backend as one unknown code, and the hint for that
         // says to drop the code; the customer should choose one instead. Inside one code,
         // spaces and a leading "mã" are dropped ("mã GIAM 10" → GIAM10).
@@ -354,6 +379,7 @@ export function runV5Tool(backend: RestaurantBackend, session: ToolSession, name
           district: (input.district as string | null) ?? undefined,
           promoCode,
         };
+        session.lastDraft = draft;
         const quote = backend.quoteOrder(draft);
         if (!quote.ok) return result(quote, () => "");
         const id = newQuoteId(session);
@@ -362,8 +388,8 @@ export function runV5Tool(backend: RestaurantBackend, session: ToolSession, name
       }
 
       case "place_order": {
-        const asked = String(input.quote_id ?? "").trim();
-        const id = [...session.quotes.keys(), ...session.placed.keys()].find((k) => k.toLowerCase() === asked.toLowerCase()) ?? asked;
+        const asked = String(input.quote_id ?? "");
+        const id = findQuoteId(session, asked) ?? asked.trim();
         const draft = session.quotes.get(id);
         if (!draft) {
           const order = session.placed.get(id);
@@ -398,18 +424,21 @@ export function runV5Tool(backend: RestaurantBackend, session: ToolSession, name
   }
 }
 
-export function v5Tools(backend: RestaurantBackend, onCall?: (event: ToolCallEvent) => void, info?: RestaurantInfo) {
-  const session = createToolSession(backend, info);
+/** A last change to each tool's output text before the model reads it (v5 uses none). */
+export type OutputFilter = (text: string) => string;
+
+export function v5Tools(backend: RestaurantBackend, session: ToolSession, onCall?: (event: ToolCallEvent) => void, filter: OutputFilter = (text) => text) {
   return TOOL_NAMES.map((name) =>
     tool(name, TOOL_SPECS[name].description, TOOL_SPECS[name].shape, async (args: Record<string, unknown>) => {
       const outcome = runV5Tool(backend, session, name, args);
-      onCall?.({ tool: name, input: args, isError: outcome.isError, content: outcome.content });
-      return { content: [{ type: "text" as const, text: outcome.content }], isError: outcome.isError };
+      const content = filter(outcome.content);
+      onCall?.({ tool: name, input: args, isError: outcome.isError, content });
+      return { content: [{ type: "text" as const, text: content }], isError: outcome.isError };
     }),
   );
 }
 
 /** One server per conversation: the backend and the quotes belong to that conversation. */
-export function createV5Server(backend: RestaurantBackend, onCall?: (event: ToolCallEvent) => void, info?: RestaurantInfo) {
-  return createSdkMcpServer({ name: SERVER_NAME, version: "2.0.0", alwaysLoad: true, tools: v5Tools(backend, onCall, info) });
+export function createV5Server(backend: RestaurantBackend, session: ToolSession, onCall?: (event: ToolCallEvent) => void, filter?: OutputFilter) {
+  return createSdkMcpServer({ name: SERVER_NAME, version: "2.0.0", alwaysLoad: true, tools: v5Tools(backend, session, onCall, filter) });
 }
