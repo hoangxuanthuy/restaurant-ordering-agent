@@ -16,6 +16,7 @@ conversation. Nothing is claimed without a report in [`evals/`](evals).
 | Version | What changed | Score | Pass rate | Order accuracy | Critical failures | Cost / conversation |
 |---|---|---|---|---|---|---|
 | v0 | Course baseline: menu pasted into the prompt, no tools | 69.7 | 36% | 0% | 1 / 75 | $0.0020 |
+| [v1](docs/NOTES.md#v1-chat-with-the-restaurant-messages-api-no-tools) | Messages API chat: history, data from the backend, typed error handling | 68.9 | 35% | 0% | 1 / 75 | $0.0020 |
 
 All runs: agent, customer simulator and judge on `claude-haiku-5-5`, 25 scenarios × 3 trials.
 Details and the reasoning behind each change: [`docs/NOTES.md`](docs/NOTES.md).
@@ -49,8 +50,8 @@ Requires Node.js 22+ and an Anthropic API key.
 npm install
 cp .env.example .env          # then put your key in ANTHROPIC_API_KEY
 npm test                      # unit tests, no network
-npm run eval -- --agent agents/v0-baseline.ts --only S01,S07
-npm run chat -- --agent agents/v0-baseline.ts   # talk to an agent yourself
+npm run eval -- --agent agents/v1.ts --only S01,S07
+npm run chat -- --agent agents/v1.ts   # talk to an agent yourself
 ```
 
 ## Repository layout
