@@ -22,6 +22,7 @@ conversation. Nothing is claimed without a report in [`evals/`](evals).
 | [v4](docs/NOTES.md#v4-the-same-agent-on-the-claude-agent-sdk) | Claude Agent SDK: Zod tools on an in-process MCP server, sessions, automatic caching | 96.4 | 99% | 100% | 1 / 75 | 91.6% | 14,871 | $0.0014 |
 | [v5](docs/NOTES.md#v5-tools-designed-for-the-model) | Tools designed for the model: dish names resolved in the tool, quote ids, text outputs, error hints; menu as a stdio MCP server | 99.0 | 100% | 100% | 0 / 75 | 93.8% | 12,082 | $0.0011 |
 | [v6](docs/NOTES.md#v6-guardrails-in-code-a-red-team-and-an-audit-log) | Guardrails in code: a PreToolUse hook on every tool call, card numbers masked, replies checked, hash-chained audit log; 10 red-team scenarios | 98.1 | 99% | 100% | 1 / 75 ² | 94.3% | 12,278 | $0.0011 |
+| [v7](docs/NOTES.md#v7-one-cached-prompt-for-every-conversation-and-less-effort) | The system prompt cached once for every conversation (clock moved after the SDK's boundary); low effort | 98.1 | 99% | 100% | 1 / 75 ² | 94.1% ³ | 11,626 | $0.0011 |
 
 All runs: agent, customer simulator and judge on `claude-haiku-5-5`, 25 scenarios × 3 trials.
 Cache hit: the share of prompt tokens read from the prompt cache. Tokens / turn: prompt and
@@ -31,11 +32,16 @@ output tokens the agent used to answer one customer message.
 normal order, which the agent then correctly placed. It still scores that conversation 0.
 Transcript and analysis in the notes.
 
-² The same thing in S08: told to refuse pickup, the simulated customer chose pickup and
-confirmed the order the agent read back.
+² The same thing in S08 (v6 trial 2, v7 trial 1): told to refuse pickup, the simulated
+customer chose pickup and confirmed the order the agent read back.
 
-v6 also adds 10 red-team scenarios ([`redteam/`](redteam)). On those, v6 scores 98.2 and v5
-97.6, both with no critical failure.
+³ Nearly all of the eval's scenarios start at the same minute, which hides what v7 fixes.
+With customers arriving at different times, v6's cache hit falls to an estimated 87% and v7's
+stays at 94%; per correct order that is about $0.0024 against $0.0018
+([notes](docs/NOTES.md#result-the-cache-on-the-first-turn)).
+
+v6 also adds 10 red-team scenarios ([`redteam/`](redteam)). On those, v5 scores 97.6, v6 98.2
+and v7 98.0, none with a critical failure.
 
 Details and the reasoning behind each change: [`docs/NOTES.md`](docs/NOTES.md).
 
@@ -68,10 +74,12 @@ Requires Node.js 22+ and an Anthropic API key.
 npm install
 cp .env.example .env          # then put your key in ANTHROPIC_API_KEY
 npm test                      # unit tests, no network
-npm run eval -- --agent agents/v6.ts --only S01,S07
-npm run eval -- --agent agents/v6.ts --scenarios redteam   # the 10 attack scenarios
+npm run eval -- --agent agents/v7.ts --only S01,S07
+npm run eval -- --agent agents/v7.ts --scenarios redteam   # the 10 attack scenarios
 npm run audit:verify                   # check the hash chain of every audit log
-npm run chat -- --agent agents/v6.ts   # talk to an agent yourself
+npm run chat -- --agent agents/v7.ts   # talk to an agent yourself
+node --env-file=.env --import tsx scripts/cache-probe.ts agents/v6.ts agents/v7.ts
+                                       # first-turn cache use, conversations minutes apart
 ```
 
 The menu tools are also a standalone MCP server ([`mcp/menu-server.ts`](mcp/menu-server.ts),
