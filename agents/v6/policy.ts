@@ -266,8 +266,14 @@ export function checkReply(reply: string, context: ReplyContext): ReplyCheck {
   const names = idNames(context.menu);
   const ids = [...names.keys()].filter((id) => id.includes("-")).sort((a, b) => b.length - a.length);
   if (ids.length) {
-    const itemId = new RegExp(`(?<![\\w/.-])(?:${ids.map(escapeRegExp).join("|")})(?![\\w/-])`, "g");
-    apply("item-id", (t) => t.replace(itemId, (id) => names.get(id)!));
+    const alternatives = ids.map(escapeRegExp).join("|");
+    // "**Phở gà** (pho-ga)": the id only repeats the name before it, so it goes with its brackets.
+    const repeated = new RegExp(`\\s?\\(\\s*(${alternatives})\\s*\\)`, "g");
+    const afterItsName = (before: string, id: string) => before.replace(/[\s*_]+$/, "").toLowerCase().endsWith(names.get(id)!.toLowerCase());
+    const itemId = new RegExp(`(?<![\\w/.-])(?:${alternatives})(?![\\w/-])`, "g");
+    apply("item-id", (t) =>
+      t.replace(repeated, (match, id: string, at: number) => (afterItsName(t.slice(0, at), id) ? "" : match)).replace(itemId, (id) => names.get(id)!),
+    );
   }
   return { reply: text, findings };
 }

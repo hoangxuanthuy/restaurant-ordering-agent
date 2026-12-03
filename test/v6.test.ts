@@ -179,6 +179,8 @@ test("v6 reply: internals taken out, ids turned into names, card numbers masked"
   assert.equal(checkReply("I'll use the `place_order` tool now.", context).reply, "I'll use now.");
   // them-trung is "Thêm trứng chần" on phở bò and "Thêm trứng ốp la" on cơm tấm.
   assert.equal(checkReply("1 com-tam-suon them-trung", context).reply, "1 Cơm tấm sườn nướng Thêm trứng");
+  // An id in brackets after its own name repeats it; after another name it is the only name.
+  assert.equal(checkReply("- **Phở gà** (pho-ga)\n- Phở bò (pho-ga)", context).reply, "- **Phở gà**\n- Phở bò (Phở gà)");
 });
 
 test("v6 reply: an ordinary reply is returned exactly as written", () => {
