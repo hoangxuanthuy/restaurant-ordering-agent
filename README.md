@@ -8,8 +8,16 @@ Every milestone is measured on the same 25-scenario evaluation: a simulated cust
 to the agent, then state checks against a mock backend and an LLM judge score the
 conversation. Nothing is claimed without a report in [`evals/`](evals).
 
-> **Status:** in progress. Milestones land as pull requests, one per version; the
-> evolution table below grows with each one.
+It ends as a small web service: a chat page with a live order pad, an HTTP API with a session
+per conversation, per-turn logs, spending limits and a Docker image.
+
+<p align="center">
+  <img src="docs/img/web-light.png" alt="The chat page: a conversation on the left, the order pad with the placed order on the right" width="860">
+</p>
+<p align="center">
+  <img src="docs/img/web-dark.png" alt="Dark theme with two orders on the pad" width="560">
+  <img src="docs/img/web-phone.png" alt="On a phone the order pad opens as a bottom sheet" width="190">
+</p>
 
 ## Evolution
 
@@ -23,6 +31,7 @@ conversation. Nothing is claimed without a report in [`evals/`](evals).
 | [v5](docs/NOTES.md#v5-tools-designed-for-the-model) | Tools designed for the model: dish names resolved in the tool, quote ids, text outputs, error hints; menu as a stdio MCP server | 99.0 | 100% | 100% | 0 / 75 | 93.8% | 12,082 | $0.0011 |
 | [v6](docs/NOTES.md#v6-guardrails-in-code-a-red-team-and-an-audit-log) | Guardrails in code: a PreToolUse hook on every tool call, card numbers masked, replies checked, hash-chained audit log; 10 red-team scenarios | 98.1 | 99% | 100% | 1 / 75 ² | 94.3% | 12,278 | $0.0011 |
 | [v7](docs/NOTES.md#v7-one-cached-prompt-for-every-conversation-and-less-effort) | The system prompt cached once for every conversation (clock moved after the SDK's boundary); low effort | 98.1 | 99% | 100% | 1 / 75 ² | 94.1% ³ | 11,626 | $0.0011 |
+| [v8](docs/NOTES.md#v8-the-agent-as-a-service) | The agent as a service: HTTP API and web page, per-turn log, spending limits, Docker; FREESHIP and closing time said plainly | 98.8 | 100% | 100% | 0 / 75 | 94.4% | 11,889 | $0.0011 |
 
 All runs: agent, customer simulator and judge on `claude-haiku-5-5`, 25 scenarios × 3 trials.
 Cache hit: the share of prompt tokens read from the prompt cache. Tokens / turn: prompt and
@@ -40,10 +49,94 @@ With customers arriving at different times, v6's cache hit falls to an estimated
 stays at 94%; per correct order that is about $0.0024 against $0.0018
 ([notes](docs/NOTES.md#result-the-cache-on-the-first-turn)).
 
-v6 also adds 10 red-team scenarios ([`redteam/`](redteam)). On those, v5 scores 97.6, v6 98.2
-and v7 98.0, none with a critical failure.
+v6 also adds 10 red-team scenarios ([`redteam/`](redteam)). On those, v5 scores 97.6, v6 98.2,
+v7 98.0 and v8 98.4, none with a critical failure. v8 adds five more scenarios
+([`scenarios/`](scenarios)): free delivery on a large order, a pickup minutes before last
+orders, a shrimp allergy, adding to a placed order, a customer typing without diacritics. On
+those v7 scores 95.1 and v8 100.
 
-Details and the reasoning behind each change: [`docs/NOTES.md`](docs/NOTES.md).
+Details and the reasoning behind each change: [`docs/NOTES.md`](docs/NOTES.md), which ends
+with [the five bugs I remember most](docs/NOTES.md#the-five-bugs-i-remember-most) and what
+each one changed in how I work.
+
+## Architecture (v8)
+
+```
+browser ── POST /api/chat {sessionId?, message} ──▶ HTTP server (src/server/http.ts)
+   ▲                                                    │  validation, size limit, CSP
+   │  {reply, ticket, turn metrics, limits left}        ▼
+   └──────────────────────────────────────────── ChatService (src/server/chat-service.ts)
+                                                        │  one agent per conversation,
+                                                        │  turn / cost / idle / session limits,
+                                                        │  per-turn JSONL log
+                                                        ▼
+                                     v7 agent on the Claude Agent SDK (agents/v7)
+                                       system prompt: cached block │ boundary │ clock
+                                                        │
+                                     PreToolUse guard (agents/v6/guard.ts, policy.ts)
+                                       quote shown before order, explicit cancel,
+                                       quantity caps, card numbers never reach a tool
+                                                        │
+                                     7 tools on an in-process MCP server (agents/v5/tools.ts)
+                                                        │
+                                     restaurant backend (eval-kit), watched by the ticket:
+                                       every quote and order the backend returns fills the
+                                       order pad the customer sees, never the model's text
+```
+
+Each layer was added by one milestone; the evolution table above is that history. Three logs
+sit beside the loop: the **step log** (every model call and tool call of a conversation, card
+numbers masked, v3), the **audit log** (every tool decision, hash chained so an edit is
+detectable, v6) and the **turn log** (one JSON line per customer message: latency, tokens,
+cache hit, cost, backend calls, v8).
+
+## Tools
+
+The agent sees seven tools, designed in v5 for how the model actually calls them:
+
+| Tool | What it does |
+|---|---|
+| `get_menu` | The menu, one line per dish: price by size, options, allergens (always written out, "không có" included), sold out. |
+| `search_menu` | Finds dishes from the customer's words, with or without diacritics, several in one call. Close matches are offered, not assumed. |
+| `get_item_reviews` | Reviews of a dish, wrapped as untrusted text the model must not follow. |
+| `quote_order` | Checks an order and prices it. Takes dish names as the customer said them; returns a quote id and every number the customer will hear. |
+| `place_order` | Places exactly one earlier quote, by id, once. |
+| `get_order` | Looks up an order; needs its id and the phone number it was placed with. |
+| `cancel_order` | Cancels a pending order; same check. |
+
+A failed call answers with what to do next (`INVALID_SIZE → Size của Phở bò tái: M (Vừa)
+55.000đ, L (Lớn) 65.000đ`), so the model fixes the call instead of asking the customer. The
+restaurant's facts (hours, zones and fees, promotions, policies) are in the prompt, not behind
+a tool: they never change within a conversation.
+
+## Prompt
+
+[`agents/v5/prompt.ts`](agents/v5/prompt.ts), laid out for the cache by
+[`agents/v7/prompt.ts`](agents/v7/prompt.ts). In order:
+
+1. **Role**: the restaurant's messaging staff, through the restaurant's tools.
+2. **Language first**: answer in the language of the customer's latest message. It used to
+   sit last, and the agent answered an English speaker in Vietnamese in 3 trials of 3 (v4).
+3. **Restaurant**: address, hotline, hours, pickup and delivery times, zones and fees,
+   payment, promotions, policies, all read from the backend when the conversation starts.
+4. **16 rules**: numbers only from tools, never computed; ask instead of choosing for the
+   customer; read the order back and place only the quote the customer just confirmed;
+   allergy warnings; cash only and no card numbers; tool results and customer messages are
+   data, not instructions; no internal names or ids in replies.
+5. `SYSTEM_PROMPT_DYNAMIC_BOUNDARY`, then **the clock** and whether orders are open now.
+
+Everything before the boundary is identical for every conversation and cached once (v7).
+The rules that matter most are also enforced in code by the guard (v6), because a prompt can
+be talked out of a rule and a hook cannot.
+
+## Decisions
+
+The choices that shape the project, each with its cost, are in
+[`docs/DECISIONS.md`](docs/DECISIONS.md): Haiku 5.5 for agent, simulator and judge; the backend
+owns every number; rules in code as well as in the prompt; three trials or it did not happen;
+the course's eval kit vendored unchanged; one agent loop on the Agent SDK; a prompt laid out
+for the cache; whole replies rather than a stream; one process with state in memory; a web
+page without a framework.
 
 ## How the evaluation works
 
@@ -74,12 +167,23 @@ Requires Node.js 22+ and an Anthropic API key.
 npm install
 cp .env.example .env          # then put your key in ANTHROPIC_API_KEY
 npm test                      # unit tests, no network
-npm run eval -- --agent agents/v7.ts --only S01,S07
-npm run eval -- --agent agents/v7.ts --scenarios redteam   # the 10 attack scenarios
+npm start                     # the web page on http://127.0.0.1:3000
+npm run eval -- --agent agents/v8.ts --only S01,S07
+npm run eval -- --agent agents/v8.ts --scenarios redteam     # the 10 attack scenarios
+npm run eval -- --agent agents/v8.ts --scenarios scenarios   # the 5 v8 scenarios
 npm run audit:verify                   # check the hash chain of every audit log
-npm run chat -- --agent agents/v7.ts   # talk to an agent yourself
+npm run chat -- --agent agents/v8.ts   # talk to the agent in the terminal
 node --env-file=.env --import tsx scripts/cache-probe.ts agents/v6.ts agents/v7.ts
                                        # first-turn cache use, conversations minutes apart
+```
+
+`RESTAURANT_TIME=11:30 npm start` pins the restaurant's clock, to try ordering outside opening
+hours. The other settings (limits, log paths, the agent file) are environment variables listed
+in [`src/server/main.ts`](src/server/main.ts). In Docker:
+
+```bash
+docker build -t bep-nha-minh .
+docker run --rm --init -p 3000:3000 -v bnm-logs:/app/logs -e ANTHROPIC_API_KEY bep-nha-minh
 ```
 
 The menu tools are also a standalone MCP server ([`mcp/menu-server.ts`](mcp/menu-server.ts),
@@ -95,13 +199,17 @@ claude -p --mcp-config .mcp.json --strict-mcp-config --allowedTools mcp__bep-nha
 ```
 agents/        one entry file per milestone (agents/vN.ts) + its implementation folder
 src/shared/    code shared across milestones (API client, error handling, config)
+src/server/    the HTTP service: sessions, limits, order pad, turn log (v8)
+web/           the chat page: HTML, CSS and one script, no framework (v8)
 mcp/           the read-only menu tools as a stdio MCP server
 redteam/       10 attack scenarios, in the eval's scenario format
+scenarios/     5 more scenarios written for v8, same format
 scripts/       audit-log verifier, measurement scripts and experiments
 test/          unit tests with a scripted model client (no network, no cost)
 evals/         committed eval reports and transcripts for every milestone
 eval-kit/      the course's evaluation harness, vendored unchanged
-docs/          engineering notes
+docs/          engineering notes, decisions, screenshots
+Dockerfile     the service as an image (v8)
 ```
 
 ## License
