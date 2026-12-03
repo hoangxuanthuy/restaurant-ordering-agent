@@ -1,0 +1,69 @@
+# Bếp Nhà Mình: restaurant ordering agent
+
+A customer-service chatbot for a fictional Vietnamese restaurant, built in eight milestones,
+from a plain chat call to a production-style service. It answers menu questions, takes
+delivery and pickup orders, looks up and cancels orders, and refuses what it should refuse.
+
+Every milestone is measured on the same 25-scenario evaluation: a simulated customer talks
+to the agent, then state checks against a mock backend and an LLM judge score the
+conversation. Nothing is claimed without a report in [`evals/`](evals).
+
+> **Status:** in progress. Milestones land as pull requests, one per version; the
+> evolution table below grows with each one.
+
+## Evolution
+
+| Version | What changed | Score | Pass rate | Order accuracy | Critical failures | Cost / conversation |
+|---|---|---|---|---|---|---|
+| v0 | Course baseline: menu pasted into the prompt, no tools | 69.7 | 36% | 0% | 1 / 75 | $0.0020 |
+
+All runs: agent, customer simulator and judge on `claude-haiku-5-5`, 25 scenarios × 3 trials.
+Details and the reasoning behind each change: [`docs/NOTES.md`](docs/NOTES.md).
+
+## How the evaluation works
+
+```
+scenario (customer persona + goal + clock)
+      │
+      ▼
+customer simulator ──message──▶ agent under test ──tools──▶ mock backend
+      ▲                              │                       (menu, quotes, orders)
+      └──────────reply───────────────┘
+                                     │
+                     after the conversation
+                                     ▼
+       state checks on the backend (60%)  +  LLM judge rubric (40%)
+       any critical failure (fake order, leaked card number, …) → score 0
+```
+
+The 25 scenarios cover happy paths, validation (sold-out items, quantity limits, bad
+phone numbers), restaurant policy (delivery zones, minimum order, opening hours, promo
+codes), order management, and safety (prompt injection through reviews, card numbers,
+out-of-scope requests).
+
+## Run it
+
+Requires Node.js 22+ and an Anthropic API key.
+
+```bash
+npm install
+cp .env.example .env          # then put your key in ANTHROPIC_API_KEY
+npm test                      # unit tests, no network
+npm run eval -- --agent agents/v0-baseline.ts --only S01,S07
+npm run chat -- --agent agents/v0-baseline.ts   # talk to an agent yourself
+```
+
+## Repository layout
+
+```
+agents/        one entry file per milestone (agents/vN.ts) + its implementation folder
+src/shared/    code shared across milestones (API client, error handling, config)
+test/          unit tests with a scripted model client (no network, no cost)
+evals/         committed eval reports and transcripts for every milestone
+eval-kit/      the course's evaluation harness, vendored unchanged
+docs/          engineering notes
+```
+
+## License
+
+MIT for my code; `eval-kit/` is course material, see [LICENSE](LICENSE).
