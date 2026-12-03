@@ -253,3 +253,90 @@ A first version ran the pattern over the finished JSON line and broke it when a 
   every schema for that pattern.
 - The step logger read its directory when the module was imported, before a test could
   point it at a temp folder. It now resolves the path when a logger is created.
+
+## v4: the same agent on the Claude Agent SDK
+
+**What:** [`agents/v4`](../agents/v4). The v3 agent moved to `@anthropic-ai/claude-agent-sdk`.
+The eight tools are now `tool()` definitions with Zod schemas, served by an in-process MCP
+server (`createSdkMcpServer`). Names, descriptions, the system prompt and the backend
+dispatch are shared with v3 on purpose, so the comparison measures the harness and nothing
+else. One `query()` per customer turn; later turns `resume` the session.
+
+The agent is locked down: `tools: []` (no Bash, Read, WebFetch…), `allowedTools` lists only
+the eight restaurant tools, `permissionMode: "dontAsk"` denies anything else without asking,
+and `settingSources: []` keeps my own settings and CLAUDE.md out. It also runs in an empty
+temporary working directory with its own `CLAUDE_CONFIG_DIR`. By default the SDK saves every
+session under `~/.claude/projects/` and tells the model its working directory, so each eval
+conversation would land among my own Claude Code sessions, and the agent would be told where
+this repo lives.
+
+Two more leaks came out of an independent review of this milestone:
+
+- **Environment.** The SDK's `env` option replaces the child process's environment, and my
+  first version passed `{...process.env}`. Started from a terminal inside Claude Code, that
+  hands the agent the parent session's model, effort level and messaging token, which
+  `settingSources: []` does not filter. The agent now gets an allowlist: `PATH`, `HOME`,
+  `TMPDIR`, `LANG` and the API key.
+- **Turns the eval gave up on.** The runner stops waiting after 180 s and grades the backend
+  state, but the SDK process kept running and could still place an order after grading.
+  Each turn now has an `AbortController`, aborted in `close()`.
+
+The review also restored two guards v3 had (a refused or cut-off reply is never sent as is),
+and stopped an all-zero usage report from a crashed turn from resetting the usage tracker,
+which would have billed the whole session again on the next turn. The results above were measured before
+these fixes. None of them changes a normal turn, and S01 and S07 still pass after them.
+
+### Result
+
+[`npm run compare`](../evals/v4-vs-v3.md), both 25 scenarios × 3 trials:
+
+| | Score | Pass | Order acc. | Critical | $/conv | $/correct order | Tokens/turn | Cache hit | p95 latency |
+|---|---|---|---|---|---|---|---|---|---|
+| v3 | 96.5 | 97.3% | 97.8% | 1 / 75 | $0.0045 | $0.0077 | 13,370 | 0% | 7.4 s |
+| **v4** | 96.4 | **98.7%** | **100%** | 1 / 75 | **$0.0014** | **$0.0024** | 14,871 | **91.6%** | **6.2 s** |
+
+Same quality, **a third of the cost**. Almost all of the saving is prompt caching, which the
+SDK turns on by itself: 91.6% of input tokens are cache reads, billed at a tenth of the
+normal price. v3 sends the same system prompt and tool definitions on every call and pays
+for them in full each time (that is fixed by hand in v7).
+
+### What the SDK does for me
+
+- The agent loop: calling the model, running tools, sending results back, stopping.
+- History and sessions: `resume` reloads the conversation from disk; my code keeps only a
+  session id instead of a message array.
+- Prompt caching, retries with backoff, and cost accounting per model (`modelUsage`).
+- Zod schemas turned into tool definitions, with the input validated before my handler runs.
+- A permission layer (`allowedTools`, `permissionMode`) that v6 will build on with hooks.
+
+### What it costs
+
+- **Startup per turn.** Each `query()` starts a Claude Code process and reloads the session:
+  0.4 s median, measured from the call to the `init` message over 21 turns. Caching more than
+  makes up for it here (p50 3.4 s vs 3.6 s), but it is a fixed cost every turn.
+- **About 1,500 extra tokens per turn**, which I can now read in the session files: the SDK
+  adds a line saying it is "a Claude agent, built on Anthropic's Claude Agent SDK", an
+  environment block (working directory, OS, shell, tips for `curl`), the model's name and
+  knowledge cutoff, a remaining-token counter, and **today's real date**. None of it helps a
+  restaurant agent, and the date can contradict the restaurant clock the scenarios use
+  (the prompt gives 2 Dec 2026, 11:30; the SDK says "Today's date is" the real day). Cached,
+  these tokens are cheap, but they still take attention.
+- **An extra model call per conversation** to give the session a title, unless `title` is
+  set. It is set here.
+- **Less direct control over the history.** In v3, when the reply is replaced by a fallback,
+  the history stores what the customer was actually told. Here the session stores the
+  model's own output and I cannot edit it, only resume it.
+
+### Two agent failures, from the shared prompt
+
+Reading the per-scenario changes showed two weaknesses that are in the prompt v3 and v4
+share, made more visible here:
+
+- **S21 (English customer):** v4 answered in Vietnamese in all 3 trials (v3: 1 of 3). The
+  language rule sits at the end of the prompt, next to "xưng em, gọi anh/chị", which pulls
+  towards Vietnamese.
+- **S23 (vague request, critical):** the customer wrote "cho 2 tô phở", and in one trial the
+  agent searched for "pho bo" and quoted beef pho without asking beef or chicken.
+
+I left the prompt unchanged in v4 so the comparison stays about the SDK. Both are fixed in
+v5, where tool and prompt wording is the subject.
