@@ -1,0 +1,10 @@
+node_modules/
+.env
+.env.*
+!.env.example
+# raw eval runs; curated runs are copied to evals/
+eval-kit/results/
+results/
+logs/
+*.log
+.DS_Store
