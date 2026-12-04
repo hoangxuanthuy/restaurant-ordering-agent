@@ -819,12 +819,12 @@ function boardTabs(info, id, groups, hintId, all = false, offers = null) {
 
 /** The side column scrolls on its own on a short screen: its last rows fade while more is
  *  below them. */
-const sideBoard = () => els.sideBoardBody.closest(".board");
+/** The side menu's list scrolls inside its card; while more is below, it fades out there. */
 function markSideCut() {
-  const board = sideBoard();
-  board.classList.toggle("is-cut", board.scrollTop + board.clientHeight < board.scrollHeight - 2);
+  const list = els.sideBoardBody;
+  list.classList.toggle("is-cut", list.scrollTop + list.clientHeight < list.scrollHeight - 2);
 }
-sideBoard().addEventListener("scroll", markSideCut, { passive: true });
+els.sideBoardBody.addEventListener("scroll", markSideCut, { passive: true });
 new ResizeObserver(markSideCut).observe(els.sideBoardBody);
 window.addEventListener("resize", markSideCut);
 
@@ -904,6 +904,7 @@ function renderBoard() {
   if (!restaurant) return;
   els.boardBody.replaceChildren(boardNode(restaurant, "board-hint", { all: true }));
   els.sideBoardBody.replaceChildren(boardNode(restaurant, "side-menu-hint", { all: true, brief: true, picker: true }));
+  markSideCut();
   els.sideMenuHint.textContent = canPick() ? "Bấm món để thêm vào tin nhắn" : "Bấm Trò chuyện mới để đặt món";
 }
 

@@ -427,19 +427,20 @@ textarea {
   }
   body:not(.is-welcome) .menu-column {
     display: block;
-    padding: 1.5rem 0;
+    padding: 1.5rem 0 1rem;
   }
 }
 /* The side menu: sticky beside the chat, names and prices only, scrolling on its own when
    the screen is short. */
+/* The card runs down to the message box's bottom on every screen: the screen less the header
+   (4.3rem) and the column's padding. The list inside it scrolls when the screen is short; the
+   card's frame stays put. */
 .board.board-side {
   position: sticky;
-  top: 5.5rem;
-  /* Its bottom lines up with the message box's when it fills the column. */
-  max-height: calc(100dvh - 6.5rem);
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  scrollbar-width: thin;
+  top: 5.8125rem; /* where it starts: it stays put while the conversation scrolls */
+  display: flex;
+  flex-direction: column;
+  height: calc(100dvh - 6.8125rem);
   margin-top: 0;
   padding: 1rem 0.75rem;
 }
@@ -513,9 +514,16 @@ textarea {
 .board-side .price-sized {
   display: inline;
 }
-/* Cut off at the bottom when the screen is short: the board fades out there, so it reads as
+.board-side .board-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+/* Cut off at the bottom when the screen is short: the list fades out there, so it reads as
    more below. */
-.board.board-side.is-cut {
+.board-side .board-body.is-cut {
   -webkit-mask-image: linear-gradient(#000 calc(100% - 2.5rem), transparent);
   mask-image: linear-gradient(#000 calc(100% - 2.5rem), transparent);
 }
