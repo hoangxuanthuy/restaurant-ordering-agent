@@ -12,6 +12,9 @@ It ends as a small web service: a chat page with a live order pad, an HTTP API w
 per conversation, per-turn logs, spending limits and a Docker image.
 
 <p align="center">
+  <img src="docs/img/web-welcome.png" alt="The welcome screen: opening hours, delivery and pickup, the menu board with its prices and offers, and the empty order pad explaining how to order" width="860">
+</p>
+<p align="center">
   <img src="docs/img/web-light.png" alt="The chat page: a conversation on the left, the order pad with the placed order on the right" width="860">
 </p>
 <p align="center">

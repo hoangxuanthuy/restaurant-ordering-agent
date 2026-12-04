@@ -11,13 +11,13 @@
  */
 import { join } from "node:path";
 import { RestaurantBackend } from "../../eval-kit/src/backend/restaurant-backend";
-import { isTimeInRange, localTimeHHMM } from "../../eval-kit/src/backend/text-and-time-utils";
 import { loadAgentModule } from "../../eval-kit/src/cli/load-agent-module";
 import { loadPricing } from "../../eval-kit/src/metrics/usage-cost-calculator";
 import { createBackendState, KIT_ROOT, loadRestaurantData } from "../../eval-kit/src/runner/scenario-loader";
 import { ChatService, DEFAULT_LIMITS } from "./chat-service";
 import { restaurantClock } from "./clock";
 import { createHttpServer, defaultFontRoot } from "./http";
+import { restaurantView } from "./restaurant";
 import { createTurnLog } from "./turn-log";
 
 const env = process.env;
@@ -65,12 +65,7 @@ const server = createHttpServer({
   chat,
   webRoot: join(REPO, "web"),
   fontRoot: defaultFontRoot(),
-  status: () => {
-    const now = clock();
-    const localTime = localTimeHHMM(now, data.timezone);
-    const { name, address, hotline, hours } = data;
-    return { name, address, hotline, hours, localTime, acceptingOrders: isTimeInRange(localTime, hours.open, hours.lastOrder) };
-  },
+  status: () => restaurantView(data, clock()),
 });
 
 const sweeper = setInterval(() => {

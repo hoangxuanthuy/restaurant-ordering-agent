@@ -10,6 +10,7 @@ import { KIT_ROOT } from "../eval-kit/src/runner/scenario-loader";
 import { ChatError, ChatService, type Limits } from "../src/server/chat-service";
 import { restaurantClock, vietnamIso } from "../src/server/clock";
 import { createHttpServer } from "../src/server/http";
+import { restaurantView } from "../src/server/restaurant";
 import { emptyTicket, updateTicket, watchBackend } from "../src/server/ticket";
 import { type TurnRecord, turnMetrics } from "../src/server/turn-log";
 import { LUNCH, makeBackend, restaurantData } from "./support/fixtures";
@@ -392,7 +393,7 @@ async function http(t: { after: (fn: () => void) => void }) {
     chat,
     webRoot,
     fontRoot: webRoot,
-    status: () => ({ name: "Bếp Nhà Mình", address: "", hotline: "028", hours: { open: "07:00", close: "21:30", lastOrder: "21:00" }, localTime: "11:30", acceptingOrders: true }),
+    status: () => restaurantView(restaurantData, LUNCH),
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => server.close());
@@ -465,5 +466,25 @@ test("http: the page and its files, with security headers; nothing outside the w
     assert.equal((await fetch(`${base}${path}`)).status, 404, path);
   }
   assert.equal((await fetch(`${base}/`, { method: "PUT" })).status, 405);
-  assert.equal((await fetch(`${base}/api/restaurant`)).status, 200);
+  const restaurant = await fetch(`${base}/api/restaurant`);
+  assert.equal(restaurant.status, 200);
+  assert.equal((await restaurant.json()).menu.length, restaurantData.menu.length);
+});
+
+test("the restaurant view: the menu as printed, prices from the data, nothing internal", () => {
+  const view = restaurantView(restaurantData, LUNCH);
+  assert.equal(view.localTime, "11:30");
+  assert.equal(view.acceptingOrders, true);
+  assert.equal(restaurantView(restaurantData, "2026-12-02T21:15:00+07:00").acceptingOrders, false);
+
+  const pho = view.menu.find((item) => item.id === "pho-bo");
+  assert.deepEqual(pho?.prices, [
+    { size: "Vừa", price: 55000 },
+    { size: "Lớn", price: 65000 },
+  ]);
+  assert.deepEqual(view.menu.find((item) => item.id === "tra-da")?.prices, [{ price: 5000 }]);
+  assert.equal(view.menu.filter((item) => !item.available).length, restaurantData.menu.filter((item) => !item.available).length);
+  // Aliases, options, allergens and promotion rules stay behind the tools: the agent answers those.
+  assert.ok(view.menu.every((item) => !("aliases" in item) && !("options" in item) && !("allergens" in item)));
+  assert.deepEqual(Object.keys(view.promotions[0]).sort(), ["code", "description"]);
 });

@@ -26,6 +26,17 @@ const els = {
   sheet: $("pad-sheet"),
   sheetBody: $("pad-sheet-body"),
   sheetClose: $("pad-sheet-close"),
+  facts: $("facts"),
+  factHours: $("fact-hours"),
+  factDelivery: $("fact-delivery"),
+  factPickup: $("fact-pickup"),
+  board: $("board"),
+  boardBody: $("board-body"),
+  showMenu: $("show-menu"),
+  menuSheet: $("menu-sheet"),
+  menuSheetBody: $("menu-sheet-body"),
+  menuSheetClose: $("menu-sheet-close"),
+  menuSheetHint: $("menu-sheet-hint"),
 };
 
 const STORE_KEY = "bnm-chat";
@@ -276,7 +287,7 @@ function padNode(ticket, { titled = true } = {}) {
   if (titled) root.append(el("p", "pad-title", "Phiếu gọi món"));
 
   if (!ticket.draft && !ticket.orders.length) {
-    root.append(el("p", "pad-empty", "Chưa có món nào. Khi quán báo giá, từng món và số tiền sẽ hiện ở đây, đúng như quán tính."));
+    root.append(padSteps());
     return root;
   }
   if (ticket.draft) {
@@ -317,6 +328,27 @@ function padNode(ticket, { titled = true } = {}) {
   return root;
 }
 
+/** The empty pad says how an order gets onto it. */
+function padSteps() {
+  const steps = el("ol", "pad-steps");
+  const step = (...parts) => {
+    const item = el("li");
+    item.append(...parts);
+    steps.append(item);
+  };
+  steps.setAttribute("role", "list"); // a list without bullets is still read as one
+  step("Nhắn món, chọn giao tận nơi hay tự\u00a0đến\u00a0lấy.");
+  step("Quán ghi món lên phiếu, kèm phí\u00a0giao và khuyến\u00a0mãi.");
+  const stamp = el("span", "stamp stamp-small", "Đã đặt");
+  stamp.setAttribute("aria-hidden", "true");
+  // "quán đóng dấu" and the stamp stay on one line
+  const withStamp = el("span", "nowrap");
+  withStamp.append("quán đóng dấu ", stamp, el("span", "visually-hidden", "Đã đặt"), ".");
+  step("Anh/chị xác nhận, ", withStamp);
+  step("Trả tiền mặt khi nhận\u00a0món.");
+  return steps;
+}
+
 /** Orders that will be paid for: not cancelled. */
 const liveOrders = (ticket) => ticket.orders.filter((o) => o.status !== "cancelled");
 const portions = (quote) => quote.lines.reduce((n, l) => n + l.quantity, 0);
@@ -348,9 +380,16 @@ els.padToggle.addEventListener("click", () => {
   els.sheet.showModal();
 });
 els.sheetClose.addEventListener("click", () => els.sheet.close());
-els.sheet.addEventListener("click", (event) => {
-  if (event.target === els.sheet) els.sheet.close();
-});
+/** A click on a dialog's backdrop closes it; one on the dialog's own padding does not. */
+function closeOnBackdrop(dialog) {
+  dialog.addEventListener("click", (event) => {
+    if (event.target !== dialog) return;
+    const box = dialog.getBoundingClientRect();
+    const inside = event.clientX >= box.left && event.clientX <= box.right && event.clientY >= box.top && event.clientY <= box.bottom;
+    if (!inside) dialog.close();
+  });
+}
+closeOnBackdrop(els.sheet);
 
 // ---------------------------------------------------------------- notice
 
@@ -432,6 +471,7 @@ const ENDED = "Dạ cuộc trò chuyện đã dài, anh/chị mở cuộc mới 
 function end(text = ENDED) {
   state.ended = true;
   save();
+  if (els.menuSheet.open) els.menuSheet.close();
   els.composer.hidden = true;
   notice(text, "Trò chuyện mới", newConversation);
 }
@@ -449,6 +489,8 @@ async function newConversation() {
   notice(null);
   renderMessages();
   renderPad();
+  renderBoard(); // drawn while the old conversation had ended, its dishes were not pickable
+  fitInput();
   els.input.focus();
   if (old) await fetch(`/api/chat/${encodeURIComponent(old)}`, { method: "DELETE" }).catch(() => undefined);
 }
@@ -490,13 +532,203 @@ function showMetrics(on) {
   store(localStorage, "bnm-metrics", on ? "1" : "0");
 }
 showMetrics(stored(localStorage, "bnm-metrics") === "1");
-els.showMetrics.addEventListener("click", () => showMetrics(els.showMetrics.getAttribute("aria-pressed") !== "true"));
+els.showMetrics.addEventListener("click", () => {
+  showMetrics(els.showMetrics.getAttribute("aria-pressed") !== "true");
+  // On a phone the switch shows only while on: once it hides, focus goes to the next button.
+  if (!els.showMetrics.checkVisibility()) els.newChat.focus();
+});
+
+// ---------------------------------------------------------------- the menu board
+
+/** Names for the menu's groups; a group the page has no name for shows under its own id. */
+const CATEGORIES = { "mon-chinh": "Món chính", "mon-them": "Món thêm", "do-uong": "Đồ uống", "trang-mieng": "Tráng miệng" };
+const thousands = (vnd) => new Intl.NumberFormat("vi-VN").format(vnd);
+
+/** "55.000đ", or "55.000 / 65.000đ" with "Vừa / Lớn" for a dish that comes in sizes. */
+function priceText(prices) {
+  if (!prices.length) return { price: "Hỏi quán", sizes: "" };
+  if (prices.length === 1) return { price: money(prices[0].price), sizes: prices[0].size ?? "" };
+  return { price: `${prices.map((p) => thousands(p.price)).join(" / ")}đ`, sizes: prices.map((p) => p.size).join(" / ") };
+}
+
+/** Plays a one-off highlight on `node` again, even if it is still running. */
+function flash(node, className) {
+  node.classList.remove(className);
+  void node.offsetWidth; // restart the animation
+  node.classList.add(className);
+}
+
+/** A dish goes into the message box, never straight to the restaurant: the customer sends it. */
+function pickDish(dish) {
+  if (!canPick()) return; // the conversation ended while the menu was open
+  const current = els.input.value.trimEnd();
+  const next = current ? `${current}, 1 ${dish.name}` : `Cho mình 1 ${dish.name}`;
+  // With a mouse or keys the caret waits in the message box; on a touch screen focusing it
+  // would open the keyboard over the menu while the customer is still picking.
+  const typing = !matchMedia("(pointer: coarse)").matches;
+  if (typing) els.input.focus();
+  if (next.length > MAX_CHARS) {
+    els.counter.textContent = "Tin đã dài, gửi trước rồi chọn tiếp nhé";
+    return;
+  }
+  els.input.value = next;
+  fitInput();
+  if (typing) els.input.setSelectionRange(next.length, next.length);
+  flash(els.composer, "is-filled");
+}
+
+/** Once the conversation has ended the menu is for reading: a dish has nowhere to go. */
+const canPick = () => !state.ended;
+
+function dishNode(dish, hintId) {
+  const { price, sizes } = priceText(dish.prices);
+  const item = el("li", "dish");
+  const pickable = dish.available && canPick();
+  const body = el(pickable ? "button" : "div", "dish-body");
+  if (!dish.available) item.classList.add("is-out");
+  if (pickable) {
+    body.type = "button";
+    body.setAttribute("aria-describedby", hintId); // "Bấm một món để thêm vào tin nhắn"
+    body.addEventListener("click", () => {
+      if (els.menuSheet.open) els.menuSheet.close();
+      pickDish(dish);
+    });
+  }
+  const detail = [sizes, dish.description].filter(Boolean).join(". ");
+  body.append(
+    el("span", "dish-name", dish.name),
+    el("span", "dish-leader"),
+    el("span", "dish-price", dish.available ? price : "Hết món"),
+    el("span", "dish-detail", detail),
+  );
+  item.append(body);
+  return item;
+}
+
+let boards = 0;
+/** The restaurant as /api/restaurant last gave it; null until it loads. */
+let restaurant = null;
+
+/** The board's content: one group of dishes at a time (tabs), and the restaurant's offers.
+ *  `hintId` is the line beside the board that says what a tap on a dish does. */
+function boardNode(info, hintId) {
+  const id = `board-${++boards}`;
+  const root = document.createDocumentFragment();
+  const groups = [...new Set(info.menu.map((dish) => dish.category))];
+  const tabs = el("div", "board-tabs");
+  tabs.setAttribute("role", "tablist");
+  tabs.setAttribute("aria-label", "Nhóm món");
+  const panel = el("div", "board-panel");
+  panel.id = `${id}-panel`;
+  panel.setAttribute("role", "tabpanel");
+  // One list per group, built once; a tab shows its own and hides the others.
+  const lists = new Map(groups.map((group) => [group, el("ul", "board-list")]));
+  for (const [group, list] of lists) {
+    list.append(...info.menu.filter((dish) => dish.category === group).map((dish) => dishNode(dish, hintId)));
+    panel.append(list);
+  }
+  const show = (group) => {
+    for (const tab of tabs.children) {
+      const selected = tab.dataset.group === group;
+      tab.setAttribute("aria-selected", String(selected));
+      tab.tabIndex = selected ? 0 : -1;
+      if (selected) panel.setAttribute("aria-labelledby", tab.id);
+    }
+    for (const [key, list] of lists) list.hidden = key !== group;
+  };
+  groups.forEach((group, index) => {
+    const label = CATEGORIES[group] ?? group;
+    const tab = el("button", "board-tab", label);
+    tab.type = "button";
+    tab.id = `${id}-tab-${index}`;
+    tab.dataset.group = group;
+    tab.dataset.label = label;
+    tab.setAttribute("role", "tab");
+    tab.setAttribute("aria-controls", panel.id);
+    tab.addEventListener("click", () => show(group));
+    tabs.append(tab);
+  });
+  // Arrow keys, Home and End move between the tabs, as in any tab list.
+  tabs.addEventListener("keydown", (event) => {
+    const all = [...tabs.children];
+    const at = all.indexOf(document.activeElement);
+    const index = { ArrowRight: at + 1, ArrowLeft: at - 1, Home: 0, End: all.length - 1 }[event.key];
+    if (index === undefined) return;
+    const next = all[(index + all.length) % all.length];
+    next.focus();
+    next.click();
+    event.preventDefault();
+  });
+  root.append(tabs, panel);
+  show(groups[0]);
+  if (info.promotions.length) {
+    const offers = el("ul", "board-offers");
+    offers.setAttribute("aria-label", "Mã khuyến mãi");
+    for (const promo of info.promotions) {
+      const offer = el("li", "offer");
+      offer.append(el("span", "offer-code", promo.code), el("span", "offer-text", promo.description));
+      offers.append(offer);
+    }
+    root.append(offers);
+  }
+  return root;
+}
+
+/** "88 Nguyễn Đình Chiểu, Quận 1": the address without the parts that start "Phường" or "TP". */
+const shortAddress = (address) =>
+  address
+    .split(",")
+    .map((part) => part.trim())
+    .filter((part) => !/^(Phường|TP)/i.test(part))
+    .join(", ");
+
+/** A fact's value: a main line, then one smaller line for each of `subs`. */
+function factLines(node, main, ...subs) {
+  node.replaceChildren(el("span", "fact-main", main), ...subs.map((sub) => el("span", "fact-sub", sub)));
+}
+
+/** "Phí 15.000–25.000đ", or nothing when the restaurant lists no delivery zones. */
+function feeText(zones) {
+  if (!zones.length) return "";
+  const fees = zones.map((zone) => zone.fee);
+  const [low, high] = [Math.min(...fees), Math.max(...fees)];
+  return `Phí ${low === high ? money(low) : `${thousands(low)}–${money(high)}`}`;
+}
+
+function renderRestaurant(info) {
+  factLines(els.factHours, `${info.hours.open}–${info.hours.close}`, `Nhận đơn tới ${info.hours.lastOrder}`);
+  factLines(els.factDelivery, `${String(info.deliveryMinutes).replace("-", "–")} phút`, ...[feeText(info.deliveryZones), `Đơn từ ${money(info.deliveryMinSubtotal)}`].filter(Boolean));
+  factLines(els.factPickup, `Sau ${info.pickupReadyMinutes} phút`, shortAddress(info.address));
+  els.facts.hidden = false;
+  if (!info.menu.length) return;
+  restaurant = info;
+  renderBoard();
+  els.board.hidden = false;
+  els.showMenu.hidden = false;
+}
+
+/** The menu on the welcome screen; drawn again when a new conversation starts. */
+function renderBoard() {
+  if (restaurant) els.boardBody.replaceChildren(boardNode(restaurant, "board-hint"));
+}
+
+els.showMenu.addEventListener("click", () => {
+  els.menuSheetBody.replaceChildren(boardNode(restaurant, "menu-sheet-hint"));
+  els.menuSheetHint.textContent = canPick() ? "Bấm một món để thêm vào tin nhắn" : "Bấm Trò chuyện mới để đặt món";
+  els.menuSheet.showModal();
+});
+
+els.menuSheetClose.addEventListener("click", () => els.menuSheet.close());
+closeOnBackdrop(els.menuSheet);
 
 // ---------------------------------------------------------------- restaurant status
 
 async function loadStatus() {
+  let info;
   try {
-    const info = await (await fetch("/api/restaurant")).json();
+    const response = await fetch("/api/restaurant");
+    if (!response.ok) throw new Error(`status ${response.status}`);
+    info = await response.json();
     els.status.dataset.open = String(info.acceptingOrders);
     const [long, short] = info.acceptingOrders
       ? [`Đang nhận đơn · tới ${info.hours.lastOrder}`, `Nhận đơn tới ${info.hours.lastOrder}`]
@@ -508,6 +740,13 @@ async function loadStatus() {
     els.hotline.href = `tel:${info.hotline.replace(/\D/g, "")}`;
   } catch {
     els.statusText.textContent = "Chưa kết nối được với quán";
+    return;
+  }
+  // The menu and facts are extra: if they cannot be drawn, the status line above still stands.
+  try {
+    renderRestaurant(info);
+  } catch (error) {
+    console.error("menu", error);
   }
 }
 
@@ -535,3 +774,20 @@ new ResizeObserver(([entry]) => {
   const nearEnd = window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - dockHeight - 80;
   if (grew && nearEnd && state.messages.length) scrollToEnd(false);
 }).observe(els.dock);
+
+// The fade above the dock says "more below": it shows only while content runs under the dock,
+// not over the empty space after the last message or the menu.
+function contentBottom(node) {
+  if (!node.getClientRects().length) return 0; // hidden
+  return node.getBoundingClientRect().bottom - parseFloat(getComputedStyle(node).paddingBottom);
+}
+function updateFade() {
+  const end = Math.max(contentBottom(els.welcome), contentBottom(els.messages));
+  els.dock.classList.toggle("is-clear", end <= els.dock.getBoundingClientRect().top);
+}
+window.addEventListener("scroll", updateFade, { passive: true });
+// The body keeps at least the window's height, so watch what grows inside it: the welcome
+// (a menu tab) and the conversation.
+const fadeWatch = new ResizeObserver(updateFade);
+fadeWatch.observe(els.welcome);
+fadeWatch.observe(els.messages);

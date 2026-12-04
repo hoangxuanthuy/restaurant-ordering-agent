@@ -717,7 +717,7 @@ text, which v8 fixes.
 |---|---|
 | `POST /api/chat` `{sessionId?, message}` | One customer message in, one reply out. No `sessionId` starts a conversation. |
 | `DELETE /api/chat/:id` | The customer closed the conversation; its agent is closed. |
-| `GET /api/restaurant` | Name, hotline, hours and whether orders are open now, for the page's header. |
+| `GET /api/restaurant` | What the page shows before the first message: name, hotline, hours, whether orders are open now, delivery and pickup times, delivery fees, offers, and the menu with its prices, read from the same data the agent's tools use. |
 | `GET /api/health` | `{ok, sessions}`, for Docker's health check. |
 
 A reply carries the text, the **ticket** (the order pad), the turn's metrics and what the
