@@ -2,20 +2,12 @@ import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { extname, join, normalize, resolve, sep } from "node:path";
 import { ChatError, type ChatErrorCode, type ChatService } from "./chat-service";
-
-/** What the page needs to greet the customer: name, hours, and whether orders are open now. */
-export type RestaurantStatus = () => {
-  name: string;
-  address: string;
-  hotline: string;
-  hours: { open: string; close: string; lastOrder: string };
-  localTime: string;
-  acceptingOrders: boolean;
-};
+import type { RestaurantView } from "./restaurant";
 
 export interface HttpOptions {
   chat: ChatService;
-  status: RestaurantStatus;
+  /** What the page needs to greet the customer: the restaurant, open now or not, menu, offers. */
+  status: () => RestaurantView;
   /** Folder of the web page (index.html, app.js, styles.css). */
   webRoot: string;
   /** Font files, served under /fonts/. */

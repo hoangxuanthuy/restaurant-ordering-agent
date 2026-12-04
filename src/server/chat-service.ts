@@ -4,6 +4,7 @@ import type { CreateAgent, RestaurantAgent, UsageRecord } from "../../eval-kit/s
 import type { PricingTable } from "../../eval-kit/src/metrics/usage-cost-calculator";
 import type { Clock } from "./clock";
 import { emptyTicket, type Ticket, updateTicket, watchBackend } from "./ticket";
+import { type Suggestion, suggestReplies } from "./suggestions";
 import { type TurnLog, type TurnMetrics, type TurnRecord, turnMetrics } from "./turn-log";
 
 /**
@@ -39,6 +40,8 @@ export interface ChatReply {
   sessionId: string;
   reply: string;
   ticket: Ticket;
+  /** Likely next messages for the customer to pick and finish; none once the conversation ended. */
+  suggestions: Suggestion[];
   turn: TurnMetrics & { number: number };
   limits: { turnsLeft: number; costLeftUsd: number };
   /** True when this reply used up a limit: the next message would be refused. */
@@ -219,6 +222,7 @@ export class ChatService {
         sessionId: session.id,
         reply,
         ticket: structuredClone(session.ticket),
+        suggestions: ended ? [] : suggestReplies(reply, session.ticket, this.#options.state.data),
         turn: { number: turn, ...metrics },
         limits: {
           turnsLeft: Math.max(0, this.limits.maxTurns - session.turns),

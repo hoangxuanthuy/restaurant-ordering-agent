@@ -717,18 +717,30 @@ text, which v8 fixes.
 |---|---|
 | `POST /api/chat` `{sessionId?, message}` | One customer message in, one reply out. No `sessionId` starts a conversation. |
 | `DELETE /api/chat/:id` | The customer closed the conversation; its agent is closed. |
-| `GET /api/restaurant` | Name, hotline, hours and whether orders are open now, for the page's header. |
+| `GET /api/restaurant` | What the page shows before the first message: name, hotline, hours, whether orders are open now, delivery and pickup times, delivery fees, offers, and the menu with its prices, read from the same data the agent's tools use. |
 | `GET /api/health` | `{ok, sessions}`, for Docker's health check. |
 
-A reply carries the text, the **ticket** (the order pad), the turn's metrics and what the
-conversation has left:
+A reply carries the text, the **ticket** (the order pad), two or three **suggested replies**,
+the turn's metrics and what the conversation has left:
 
 ```json
 { "sessionId": "…", "reply": "Dạ em đọc lại đơn…",
   "ticket": { "draft": { "lines": […], "total": 170000, … }, "orders": [] },
+  "suggestions": [{ "label": "Đúng rồi, đặt luôn", "text": "Đúng rồi, đặt luôn" }, …],
   "turn": { "number": 2, "latencyMs": 2938, "cacheHit": 0.93, "costUsd": 0.00041, … },
   "limits": { "turnsLeft": 28, "costLeftUsd": 0.0491 }, "ended": false }
 ```
+
+The suggested replies ([`suggestions.ts`](../src/server/suggestions.ts)) are worked out from
+the reply's words and the order pad, not asked of the model: no extra call, and nothing the
+model could get wrong about prices or orders. A rule fires only when the reply plainly asks for
+its answer ("anh/chị xác nhận giúp em nhé?", "cho em xin mã đơn và số điện thoại"), and never
+when the reply already holds that answer or is in English. Asked which dish, the customer gets
+the first dishes the reply puts forward, checked against the menu: only ones on sale, at their
+first size, and not ones already on the pad or named in an allergy warning. Picking one fills
+the message box; it is never sent on its own. Run over the 1,030 agent replies in the v7 and v8
+eval reports, no rule offered a chip that contradicts the reply. Clicking only chips, and
+typing only the name, phone and address, a conversation runs from the greeting to a placed order.
 
 [`ChatService`](../src/server/chat-service.ts) holds one agent per conversation and one
 backend for all of them, as a restaurant has one kitchen: an order placed in one conversation

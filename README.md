@@ -12,10 +12,13 @@ It ends as a small web service: a chat page with a live order pad, an HTTP API w
 per conversation, per-turn logs, spending limits and a Docker image.
 
 <p align="center">
-  <img src="docs/img/web-light.png" alt="The chat page: a conversation on the left, the order pad with the placed order on the right" width="860">
+  <img src="docs/img/web-welcome.png" alt="The welcome screen: opening hours, delivery and pickup, and the menu with its prices and offers, all of it at once or a tab per group" width="860">
 </p>
 <p align="center">
-  <img src="docs/img/web-dark.png" alt="Dark theme with two orders on the pad" width="560">
+  <img src="docs/img/web-light.png" alt="The chat page: the menu on the left, the conversation in the middle, the order pad with the placed order on the right" width="860">
+</p>
+<p align="center">
+  <img src="docs/img/web-dark.png" alt="The same page in the dark theme, switched on from the header" width="560">
   <img src="docs/img/web-phone.png" alt="On a phone the order pad opens as a bottom sheet" width="190">
 </p>
 
@@ -64,7 +67,7 @@ each one changed in how I work.
 ```
 browser ── POST /api/chat {sessionId?, message} ──▶ HTTP server (src/server/http.ts)
    ▲                                                    │  validation, size limit, CSP
-   │  {reply, ticket, turn metrics, limits left}        ▼
+   │  {reply, ticket, suggestions, metrics, limits}     ▼
    └──────────────────────────────────────────── ChatService (src/server/chat-service.ts)
                                                         │  one agent per conversation,
                                                         │  turn / cost / idle / session limits,
