@@ -18,6 +18,7 @@ const els = {
   hotline: $("hotline"),
   hotlineText: $("hotline-text"),
   showMetrics: $("show-metrics"),
+  themeSwitch: $("theme-switch"),
   newChat: $("new-chat"),
   pad: $("pad"),
   padToggle: $("pad-toggle"),
@@ -32,6 +33,9 @@ const els = {
   factPickup: $("fact-pickup"),
   board: $("board"),
   boardBody: $("board-body"),
+  menuColumn: $("menu-column"),
+  sideMenuHint: $("side-menu-hint"),
+  sideBoardBody: $("side-board-body"),
   showMenu: $("show-menu"),
   menuSheet: $("menu-sheet"),
   menuSheetBody: $("menu-sheet-body"),
@@ -57,16 +61,17 @@ function emptyState() {
 }
 
 // Storage can be blocked (site data off) or full: the page then works without remembering.
+// It is named, not passed: with site data blocked, even reading `window.localStorage` throws.
 function stored(storage, key) {
   try {
-    return storage.getItem(key);
+    return window[storage].getItem(key);
   } catch {
     return null;
   }
 }
 function store(storage, key, value) {
   try {
-    storage.setItem(key, value);
+    window[storage].setItem(key, value);
   } catch {
     // not remembered, nothing else lost
   }
@@ -74,7 +79,7 @@ function store(storage, key, value) {
 
 function load() {
   try {
-    const saved = JSON.parse(stored(sessionStorage, STORE_KEY) ?? "null");
+    const saved = JSON.parse(stored("sessionStorage", STORE_KEY) ?? "null");
     if (saved && Array.isArray(saved.messages)) return { ...emptyState(), ...saved };
   } catch {
     // A damaged entry: start fresh.
@@ -83,7 +88,7 @@ function load() {
 }
 
 function save() {
-  store(sessionStorage, STORE_KEY, JSON.stringify(state));
+  store("sessionStorage", STORE_KEY, JSON.stringify(state));
 }
 
 // ---------------------------------------------------------------- formatting
@@ -201,16 +206,23 @@ function messageNode(message) {
   return item;
 }
 
+/** Before the first message the welcome stands alone in the middle; once the conversation
+ *  starts, the menu and the order pad take their places beside it. */
+function showWelcome(on) {
+  els.welcome.hidden = !on;
+  document.body.classList.toggle("is-welcome", on);
+}
+
 function renderMessages() {
   els.messages.replaceChildren(...state.messages.map(messageNode));
-  els.welcome.hidden = state.messages.length > 0;
+  showWelcome(!state.messages.length);
 }
 
 function append(message) {
   state.messages.push(message);
   save();
   els.messages.append(messageNode(message));
-  els.welcome.hidden = true;
+  showWelcome(false);
   scrollToEnd();
 }
 
@@ -472,6 +484,7 @@ function end(text = ENDED) {
   state.ended = true;
   save();
   if (els.menuSheet.open) els.menuSheet.close();
+  renderBoard(); // the side menu is for reading now
   els.composer.hidden = true;
   notice(text, "Trò chuyện mới", newConversation);
 }
@@ -529,13 +542,28 @@ els.newChat.addEventListener("click", newConversation);
 function showMetrics(on) {
   els.showMetrics.setAttribute("aria-pressed", String(on));
   document.body.classList.toggle("show-metrics", on);
-  store(localStorage, "bnm-metrics", on ? "1" : "0");
+  store("localStorage", "bnm-metrics", on ? "1" : "0");
 }
-showMetrics(stored(localStorage, "bnm-metrics") === "1");
+showMetrics(stored("localStorage", "bnm-metrics") === "1");
 els.showMetrics.addEventListener("click", () => {
   showMetrics(els.showMetrics.getAttribute("aria-pressed") !== "true");
   // On a phone the switch shows only while on: once it hides, focus goes to the next button.
-  if (!els.showMetrics.checkVisibility()) els.newChat.focus();
+  if (!els.showMetrics.checkVisibility()) els.themeSwitch.focus();
+});
+
+// ---------------------------------------------------------------- theme switch
+
+// The page opens light (theme.js applies a saved choice before the first paint).
+function setTheme(dark) {
+  if (dark) document.documentElement.dataset.theme = "dark";
+  else delete document.documentElement.dataset.theme;
+  els.themeSwitch.setAttribute("aria-pressed", String(dark));
+}
+setTheme(document.documentElement.dataset.theme === "dark");
+els.themeSwitch.addEventListener("click", () => {
+  const dark = document.documentElement.dataset.theme !== "dark";
+  setTheme(dark);
+  store("localStorage", "bnm-theme", dark ? "dark" : "light");
 });
 
 // ---------------------------------------------------------------- the menu board
@@ -609,24 +637,65 @@ let boards = 0;
 /** The restaurant as /api/restaurant last gave it; null until it loads. */
 let restaurant = null;
 
-/** The board's content: one group of dishes at a time (tabs), and the restaurant's offers.
+/** The board's content: the dishes by group, and the restaurant's offers. On the welcome
+ *  screen one group shows at a time (tabs); with `all`, every group shows under its own
+ *  heading, so the whole menu reads at a glance.
  *  `hintId` is the line beside the board that says what a tap on a dish does. */
-function boardNode(info, hintId) {
+function boardNode(info, hintId, { all = false, tabs = true, brief = false } = {}) {
   const id = `board-${++boards}`;
   const root = document.createDocumentFragment();
   const groups = [...new Set(info.menu.map((dish) => dish.category))];
+  if (tabs) root.append(...boardTabs(info, id, groups, hintId, all));
+  else root.append(wholeMenu(info, id, groups, hintId));
+  if (info.promotions.length && !brief) {
+    const offers = el("ul", "board-offers");
+    offers.setAttribute("aria-label", "Mã khuyến mãi");
+    for (const promo of info.promotions) {
+      const offer = el("li", "offer");
+      offer.append(el("span", "offer-code", promo.code), el("span", "offer-text", promo.description));
+      offers.append(offer);
+    }
+    root.append(offers);
+  }
+  return root;
+}
+
+/** Every group under its own small heading, flowing down columns like a printed menu. */
+function wholeMenu(info, id, groups, hintId) {
+  const flow = el("div", "board-groups");
+  groups.forEach((group, index) => {
+    const section = el("div", "board-group");
+    const title = el("h3", "board-group-title", CATEGORIES[group] ?? group);
+    title.id = `${id}-group-${index}`;
+    const list = el("ul", "board-list");
+    list.setAttribute("aria-labelledby", title.id);
+    list.append(...info.menu.filter((dish) => dish.category === group).map((dish) => dishNode(dish, hintId)));
+    section.append(title, list);
+    flow.append(section);
+  });
+  return flow;
+}
+
+const ALL = "*";
+
+/** One group of dishes at a time: a tab list and the panel it controls. With `all`, a first
+ *  tab "Tất cả" shows the whole menu at once, and opens selected. */
+function boardTabs(info, id, groups, hintId, all = false) {
   const tabs = el("div", "board-tabs");
   tabs.setAttribute("role", "tablist");
   tabs.setAttribute("aria-label", "Nhóm món");
   const panel = el("div", "board-panel");
   panel.id = `${id}-panel`;
   panel.setAttribute("role", "tabpanel");
-  // One list per group, built once; a tab shows its own and hides the others.
-  const lists = new Map(groups.map((group) => [group, el("ul", "board-list")]));
-  for (const [group, list] of lists) {
+  // One view per tab, built once; a tab shows its own and hides the others.
+  const lists = new Map();
+  if (all) lists.set(ALL, wholeMenu(info, id, groups, hintId));
+  for (const group of groups) {
+    const list = el("ul", "board-list");
     list.append(...info.menu.filter((dish) => dish.category === group).map((dish) => dishNode(dish, hintId)));
-    panel.append(list);
+    lists.set(group, list);
   }
+  panel.append(...lists.values());
   const show = (group) => {
     for (const tab of tabs.children) {
       const selected = tab.dataset.group === group;
@@ -636,8 +705,8 @@ function boardNode(info, hintId) {
     }
     for (const [key, list] of lists) list.hidden = key !== group;
   };
-  groups.forEach((group, index) => {
-    const label = CATEGORIES[group] ?? group;
+  [...lists.keys()].forEach((group, index) => {
+    const label = group === ALL ? "Tất cả" : (CATEGORIES[group] ?? group);
     const tab = el("button", "board-tab", label);
     tab.type = "button";
     tab.id = `${id}-tab-${index}`;
@@ -659,19 +728,8 @@ function boardNode(info, hintId) {
     next.click();
     event.preventDefault();
   });
-  root.append(tabs, panel);
-  show(groups[0]);
-  if (info.promotions.length) {
-    const offers = el("ul", "board-offers");
-    offers.setAttribute("aria-label", "Mã khuyến mãi");
-    for (const promo of info.promotions) {
-      const offer = el("li", "offer");
-      offer.append(el("span", "offer-code", promo.code), el("span", "offer-text", promo.description));
-      offers.append(offer);
-    }
-    root.append(offers);
-  }
-  return root;
+  show(all ? ALL : groups[0]);
+  return [tabs, panel];
 }
 
 /** "88 Nguyễn Đình Chiểu, Quận 1": the address without the parts that start "Phường" or "TP". */
@@ -704,16 +762,20 @@ function renderRestaurant(info) {
   restaurant = info;
   renderBoard();
   els.board.hidden = false;
+  els.menuColumn.hidden = false;
   els.showMenu.hidden = false;
 }
 
 /** The menu on the welcome screen; drawn again when a new conversation starts. */
 function renderBoard() {
-  if (restaurant) els.boardBody.replaceChildren(boardNode(restaurant, "board-hint"));
+  if (!restaurant) return;
+  els.boardBody.replaceChildren(boardNode(restaurant, "board-hint", { all: true }));
+  els.sideBoardBody.replaceChildren(boardNode(restaurant, "side-menu-hint", { tabs: false, brief: true }));
+  els.sideMenuHint.textContent = canPick() ? "Bấm món để thêm vào tin nhắn" : "Bấm Trò chuyện mới để đặt món";
 }
 
 els.showMenu.addEventListener("click", () => {
-  els.menuSheetBody.replaceChildren(boardNode(restaurant, "menu-sheet-hint"));
+  els.menuSheetBody.replaceChildren(boardNode(restaurant, "menu-sheet-hint", { all: true }));
   els.menuSheetHint.textContent = canPick() ? "Bấm một món để thêm vào tin nhắn" : "Bấm Trò chuyện mới để đặt món";
   els.menuSheet.showModal();
 });
