@@ -168,6 +168,19 @@ textarea {
   backdrop-filter: blur(10px);
   border-bottom: 1px solid var(--line);
 }
+/* What scrolls under the header fades out instead of being cut by its line. */
+.bar::after {
+  content: "";
+  position: absolute;
+  inset: 100% 0 auto;
+  height: 1rem;
+  background: linear-gradient(var(--paper), transparent);
+  pointer-events: none;
+}
+/* Nothing to start again before the first message. */
+.is-welcome #new-chat {
+  display: none;
+}
 
 .brand {
   display: flex;
@@ -378,6 +391,15 @@ textarea {
   max-width: 46rem;
   justify-self: center;
 }
+/* Chat and pad side by side: they run from the header's left edge to its right one. */
+@media (60rem < width < 84rem) {
+  .layout {
+    max-width: none;
+  }
+  body:not(.is-welcome) .chat {
+    max-width: none;
+  }
+}
 
 .pad-column {
   padding: 1.5rem 0;
@@ -413,17 +435,20 @@ textarea {
 .board.board-side {
   position: sticky;
   top: 5.5rem;
-  max-height: calc(100dvh - 7rem);
+  /* Its bottom lines up with the message box's when it fills the column. */
+  max-height: calc(100dvh - 6.5rem);
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
   margin-top: 0;
   padding: 1rem 0.75rem;
 }
+/* Title and hint on one line, the tabs right under them. */
 .board-side .board-head {
-  flex-direction: column;
-  gap: 0.1rem;
-  margin-bottom: 0.75rem;
+  flex-flow: row wrap;
+  align-items: baseline;
+  gap: 0.1rem 0.6rem;
+  margin-bottom: 0.6rem;
 }
 .board-side .board-title {
   font-size: var(--text-m);
@@ -434,12 +459,75 @@ textarea {
 .board-side .dish-detail {
   display: none;
 }
+/* The side column's filter: one line, a drop-down of the groups. */
+.board-picker {
+  position: relative;
+  margin: 0 0.5rem 0.75rem;
+}
+.board-picker::after {
+  content: "";
+  position: absolute;
+  right: 0.95rem;
+  top: calc(50% - 0.45rem);
+  width: 0.55rem;
+  height: 0.55rem;
+  border: solid var(--board-ink);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+  pointer-events: none;
+}
+.board-select {
+  appearance: none;
+  width: 100%;
+  min-height: 2.25rem;
+  padding: 0 2.25rem 0 0.85rem;
+  border: 1px solid rgb(244 239 223 / 0.5);
+  border-radius: 10px;
+  background: rgb(244 239 223 / 0.08);
+  color: var(--board-ink);
+  font: inherit;
+  font-size: var(--text-s);
+  font-weight: 500;
+  cursor: pointer;
+}
+.board-select:focus-visible {
+  outline: 2px solid var(--board-ink);
+  outline-offset: 2px;
+}
+.board-select option {
+  background: var(--board);
+  color: var(--board-ink);
+}
+@media (hover: hover) {
+  .board-select:hover {
+    background: rgb(244 239 223 / 0.16);
+  }
+}
+/* Sizes by their initial in the side column, with a note on what they stand for; elsewhere
+   the description names them. */
+.price-sized,
+.size-note,
+.board-side .price-plain {
+  display: none;
+}
+.board-side .price-sized {
+  display: inline;
+}
+/* Cut off at the bottom when the screen is short: the board fades out there, so it reads as
+   more below. */
+.board.board-side.is-cut {
+  -webkit-mask-image: linear-gradient(#000 calc(100% - 2.5rem), transparent);
+  mask-image: linear-gradient(#000 calc(100% - 2.5rem), transparent);
+}
 /* One line a dish, name and price joined by the dots: the whole menu reads without scrolling. */
 .board-side .dish-body {
   grid-template-columns: minmax(0, max-content) minmax(0.5rem, 1fr) auto;
   min-height: 1.75rem;
   padding-block: 0.15rem;
   font-size: var(--text-s);
+}
+.board-side .dish-price {
+  font-variant-numeric: tabular-nums;
 }
 .board-side .dish-leader {
   display: block;
@@ -462,7 +550,7 @@ textarea {
   padding-bottom: 0.3rem;
 }
 /* A short laptop screen: the rows sit closer, still a comfortable click apart. */
-@media (max-height: 52rem) {
+@media (max-height: 60rem) {
   .board.board-side {
     padding-block: 0.75rem;
   }
@@ -549,6 +637,12 @@ textarea {
 .bubble ol {
   margin: 0;
   padding-left: 1.25rem;
+}
+.bubble ul {
+  list-style: disc;
+}
+.bubble li::marker {
+  color: var(--jade);
 }
 .bubble li + li {
   margin-top: 0.15rem;
@@ -658,8 +752,7 @@ body:not(.show-metrics) .message-meta {
    over a value and its smaller detail lines. */
 .facts {
   display: grid;
-  grid-template-columns: repeat(3, auto);
-  justify-content: space-between;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 1rem 1.5rem;
   margin: 1.5rem 0 0;
 }
@@ -719,9 +812,19 @@ body:not(.show-metrics) .message-meta {
   text-align: left;
   cursor: pointer;
 }
-.chip:hover {
-  border-color: var(--jade);
-  background: var(--jade-wash);
+@media (hover: hover) {
+  .chip:hover {
+    border-color: var(--jade);
+    background: var(--jade-wash);
+  }
+}
+
+/* Suggested replies: chips right above the message box, all of them in sight. */
+.replies {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: 0 0 0.6rem;
 }
 
 /* ---------------------------------------------------------------- the menu board */
@@ -766,8 +869,8 @@ body:not(.show-metrics) .message-meta {
   display: flex;
   flex-wrap: wrap;
   gap: 0.5rem;
-  margin: 0.75rem 0 0.75rem;
-  padding: 0 0.5rem 0.75rem;
+  margin: 0.75rem 0.5rem;
+  padding: 0 0 0.75rem;
   border-bottom: 1px solid var(--board-line);
 }
 .board-tab {
@@ -844,8 +947,11 @@ body:not(.show-metrics) .message-meta {
 button.dish-body {
   cursor: pointer;
 }
-button.dish-body:hover {
-  background: rgb(255 255 255 / 0.08);
+@media (hover: hover) {
+  button.dish-body:hover {
+    background: rgb(255 255 255 / 0.1);
+    box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.16);
+  }
 }
 .dish-name {
   font-weight: 600;
@@ -942,8 +1048,24 @@ button.dish-body:hover {
 }
 /* In the dialog the tabs open the board: no room above them. */
 .board-in-sheet .board-tabs {
-  margin: 0 0 0.5rem;
+  margin: 0 0.5rem 0.5rem;
   padding-bottom: 0.6rem;
+}
+/* Under a group's dishes, the codes follow as one more group. */
+.board-panel + .board-group-offers {
+  margin-top: 1rem;
+}
+/* Among the whole menu's groups the codes sit under their heading, one under another. */
+.board-group .board-offers {
+  margin: 0.25rem 0.5rem 0;
+  padding: 0.35rem 0 0;
+  border-top: 0;
+}
+.board-in-sheet .board-group .board-offers {
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-top: 0.25rem;
+  padding-top: 0.35rem;
 }
 /* The offers side by side, so they too fit the first view. */
 .board-in-sheet .board-offers {
@@ -967,12 +1089,31 @@ button.dish-body:hover {
   color: var(--board-muted);
   break-after: avoid;
 }
+/* The size note, at the right end of a heading or above a group's list on its own. */
+.board-group-title:has(.size-note) {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.board-side .size-note {
+  display: block;
+  font-size: var(--text-xs);
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--board-muted);
+}
+.board-side p.size-note {
+  margin: 0 0.5rem 0.25rem;
+  text-align: right;
+}
 /* The full menu flows down columns, group after group, like a printed menu: on a laptop
    it fits the screen without scrolling. */
 .board-groups .board-list {
   display: block;
 }
-.board-groups .dish {
+.board-groups .dish,
+.board-groups .board-group {
   break-inside: avoid;
 }
 @container (min-width: 40rem) {
@@ -1406,8 +1547,10 @@ button.dish-body:hover {
 @media (width > 60rem) {
   .menu-sheet {
     max-width: min(64rem, calc(100vw - 4rem));
-    max-height: min(92dvh, 56rem);
-    margin: auto;
+    max-height: min(calc(100dvh - 2rem), 60rem);
+    /* Held at the top, where the whole menu sits centred: a shorter group's tab does not
+       make the dialog jump to the middle. */
+    margin: max(1rem, (100dvh - 50rem) / 2) auto auto;
     border: 1px solid var(--line);
     border-radius: var(--radius-l);
     padding-bottom: 1rem;
@@ -1428,20 +1571,24 @@ button.dish-body:hover {
     align-items: baseline;
     gap: 1rem;
   }
+  .menu-sheet {
+    margin-top: max(0.75rem, (100dvh - 45rem) / 2);
+  }
   .board-in-sheet {
-    padding-block: 0.75rem;
+    padding-block: 0.5rem 0.4rem;
   }
   .board-in-sheet .board-group + .board-group {
-    margin-top: 0.75rem;
+    margin-top: 0.6rem;
   }
   .board-in-sheet .dish-body {
-    padding-block: 0.3rem;
+    min-height: 2.5rem;
+    padding-block: 0.2rem;
   }
   .board-in-sheet .dish-detail {
     line-height: 1.35;
   }
   .board-in-sheet .board-tabs {
-    margin-bottom: 0.25rem;
+    margin-bottom: 0.1rem;
     padding-bottom: 0.5rem;
   }
   .board-in-sheet .board-tab {
@@ -1686,8 +1833,21 @@ button.dish-body:hover {
     display: contents;
   }
   .facts {
-    order: 1;
-    margin-top: 1.5rem;
+    margin-top: 1.25rem;
+  }
+  /* Each fact one short run: the value and its details after it. */
+  .fact dd {
+    flex-flow: row wrap;
+    column-gap: 0.35rem;
+  }
+  .fact-sub {
+    font-size: var(--text-s);
+  }
+  .fact-main {
+    flex-basis: 100%;
+  }
+  .fact-sub + .fact-sub::before {
+    content: "· ";
   }
   .suggestions {
     margin-top: 1rem;
@@ -1705,17 +1865,26 @@ button.dish-body:hover {
       inset 0 0 0 4px var(--board-rim),
       var(--shadow);
   }
-  /* Two pills a row, all the same width; "Tất cả", when there, takes a row of its own. */
-  .board-tabs {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
   .board-tab {
-    justify-content: center;
-    padding: 0 0.5rem;
+    padding: 0 0.85rem;
   }
-  .board-tab:first-child:nth-last-child(odd) {
-    grid-column: 1 / -1;
+  .replies {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    margin-inline: -1rem;
+    padding-inline: 1rem;
+    scroll-padding-inline: 1rem 3.5rem;
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 3.5rem), transparent);
+    mask-image: linear-gradient(to right, #000 calc(100% - 3.5rem), transparent);
+  }
+  .replies > .reply {
+    flex: none;
+  }
+  .replies::after {
+    content: "";
+    flex: none;
+    width: 2.5rem; /* the last chip scrolls clear of the fade */
   }
 }
 
@@ -1782,4 +1951,10 @@ button.dish-body:hover {
 }
 :root[data-theme="dark"] .theme-sun {
   display: block;
+}
+
+/* Dark: the quán's replies a step lighter than the page, so they read as cards. */
+:root[data-theme="dark"] .message-agent .bubble {
+  background: #1a2421;
+  border-color: #2e3c37;
 }

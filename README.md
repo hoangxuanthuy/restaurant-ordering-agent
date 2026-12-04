@@ -67,7 +67,7 @@ each one changed in how I work.
 ```
 browser ── POST /api/chat {sessionId?, message} ──▶ HTTP server (src/server/http.ts)
    ▲                                                    │  validation, size limit, CSP
-   │  {reply, ticket, turn metrics, limits left}        ▼
+   │  {reply, ticket, suggestions, metrics, limits}     ▼
    └──────────────────────────────────────────── ChatService (src/server/chat-service.ts)
                                                         │  one agent per conversation,
                                                         │  turn / cost / idle / session limits,

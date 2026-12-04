@@ -35,6 +35,7 @@ const els = {
   boardBody: $("board-body"),
   menuColumn: $("menu-column"),
   sideMenuHint: $("side-menu-hint"),
+  replies: $("replies"),
   sideBoardBody: $("side-board-body"),
   showMenu: $("show-menu"),
   menuSheet: $("menu-sheet"),
@@ -57,7 +58,7 @@ const stamped = new Set(state.ticket.orders.map((o) => o.id));
 // ---------------------------------------------------------------- state
 
 function emptyState() {
-  return { sessionId: null, messages: [], ticket: { draft: null, orders: [] }, ended: false };
+  return { sessionId: null, messages: [], ticket: { draft: null, orders: [] }, suggestions: [], ended: false };
 }
 
 // Storage can be blocked (site data off) or full: the page then works without remembering.
@@ -252,7 +253,7 @@ function showTyping(on) {
 // ---------------------------------------------------------------- the order pad
 
 const FULFILLMENT = { delivery: "Giao tận nơi", pickup: "Tự đến lấy" };
-const STATUS = { pending: "Chờ xác nhận", preparing: "Đang chuẩn bị", completed: "Đã xong", cancelled: "Đã huỷ" };
+const STATUS = { pending: "Chờ quán xác nhận", preparing: "Đang chuẩn bị", completed: "Đã xong", cancelled: "Đã huỷ" };
 
 function linesNode(quote) {
   const list = el("ul", "pad-lines");
@@ -420,6 +421,41 @@ function setWaiting(on) {
   els.send.disabled = on || state.ended;
   els.input.setAttribute("aria-busy", String(on));
   showTyping(on);
+  renderReplies();
+}
+
+// ---------------------------------------------------------------- suggested replies
+
+/** Two or three likely answers to the last reply, above the message box. Picking one fills
+ *  the box, never sends: the customer finishes it (a name, a phone number) and sends it. */
+function renderReplies() {
+  const list = waiting || state.ended ? [] : (state.suggestions ?? []);
+  els.replies.replaceChildren(
+    ...list.map((suggestion) => {
+      const chip = el("button", "chip reply", suggestion.label);
+      chip.type = "button";
+      chip.addEventListener("click", () => fillReply(suggestion));
+      return chip;
+    }),
+  );
+  els.replies.hidden = !list.length;
+}
+
+function fillReply({ text, caret = text.length }) {
+  const current = els.input.value.trimEnd();
+  // Another chip picked before is swapped, not added to: the chips are alternatives.
+  const picked = (state.suggestions ?? []).some((s) => s.text.trimEnd() === current);
+  const lead = current && !picked ? `${current} ` : "";
+  const next = lead + text;
+  els.input.focus();
+  if (next.length > MAX_CHARS) {
+    els.counter.textContent = "Tin đã dài, anh/chị gửi bớt trước nhé";
+    return;
+  }
+  els.input.value = next;
+  fitInput();
+  els.input.setSelectionRange(lead.length + caret, lead.length + caret);
+  flash(els.composer, "is-filled");
 }
 
 // Sent with each message: sending the same id again returns the reply to it, never a second turn.
@@ -428,6 +464,7 @@ const messageId = () => globalThis.crypto?.randomUUID?.() ?? `${Date.now().toStr
 async function send(text, { echo = true, id = messageId() } = {}) {
   const message = text.trim();
   if (!message || waiting || state.ended) return;
+  state.suggestions = []; // answered: they belong to the reply before (cleared before append saves)
   if (echo) append({ role: "customer", text: message, id });
   const failed = (why) => append({ role: "error", text: why, retry: message, retryId: id });
   setWaiting(true);
@@ -459,6 +496,7 @@ async function send(text, { echo = true, id = messageId() } = {}) {
     }
     state.sessionId = body.sessionId;
     state.ticket = body.ticket;
+    state.suggestions = Array.isArray(body.suggestions) ? body.suggestions : [];
     notice(null);
     append({ role: "agent", text: body.reply, meta: body.turn });
     renderPad();
@@ -485,6 +523,7 @@ function end(text = ENDED) {
   save();
   if (els.menuSheet.open) els.menuSheet.close();
   renderBoard(); // the side menu is for reading now
+  renderReplies();
   els.composer.hidden = true;
   notice(text, "Trò chuyện mới", newConversation);
 }
@@ -502,6 +541,7 @@ async function newConversation() {
   notice(null);
   renderMessages();
   renderPad();
+  renderReplies();
   renderBoard(); // drawn while the old conversation had ended, its dishes were not pickable
   fitInput();
   els.input.focus();
@@ -533,7 +573,7 @@ els.composer.addEventListener("submit", (event) => {
   fitInput();
   send(text);
 });
-document.querySelectorAll(".chip").forEach((chip) => chip.addEventListener("click", () => send(chip.textContent)));
+document.querySelectorAll(".welcome .chip").forEach((chip) => chip.addEventListener("click", () => send(chip.textContent)));
 
 els.newChat.addEventListener("click", newConversation);
 
@@ -576,7 +616,11 @@ const thousands = (vnd) => new Intl.NumberFormat("vi-VN").format(vnd);
 function priceText(prices) {
   if (!prices.length) return { price: "Hỏi quán", sizes: "" };
   if (prices.length === 1) return { price: money(prices[0].price), sizes: prices[0].size ?? "" };
-  return { price: `${prices.map((p) => thousands(p.price)).join(" / ")}đ`, sizes: prices.map((p) => p.size).join(" / ") };
+  return {
+    price: `${prices.map((p) => thousands(p.price)).join(" / ")}đ`,
+    sized: `${prices.map((p) => `${(p.size ?? "").charAt(0)} ${thousands(p.price)}`).join(" · ")}đ`,
+    sizes: prices.map((p) => p.size).join(" / "),
+  };
 }
 
 /** Plays a one-off highlight on `node` again, even if it is still running. */
@@ -608,8 +652,16 @@ function pickDish(dish) {
 /** Once the conversation has ended the menu is for reading: a dish has nowhere to go. */
 const canPick = () => !state.ended;
 
+/** Two prices: "55.000 / 65.000đ" under a description that names the sizes, "V 55.000 ·
+ *  L 65.000đ" in the side column, which leaves descriptions out. One shows at a time. */
+function priceNode(price, sized) {
+  const node = el("span", "dish-price");
+  node.append(el("span", "price-plain", price), el("span", "price-sized", sized));
+  return node;
+}
+
 function dishNode(dish, hintId) {
-  const { price, sizes } = priceText(dish.prices);
+  const { price, sized, sizes } = priceText(dish.prices);
   const item = el("li", "dish");
   const pickable = dish.available && canPick();
   const body = el(pickable ? "button" : "div", "dish-body");
@@ -626,7 +678,7 @@ function dishNode(dish, hintId) {
   body.append(
     el("span", "dish-name", dish.name),
     el("span", "dish-leader"),
-    el("span", "dish-price", dish.available ? price : "Hết món"),
+    dish.available && sized ? priceNode(price, sized) : el("span", "dish-price", dish.available ? price : "Hết món"),
     el("span", "dish-detail", detail),
   );
   item.append(body);
@@ -641,46 +693,77 @@ let restaurant = null;
  *  screen one group shows at a time (tabs); with `all`, every group shows under its own
  *  heading, so the whole menu reads at a glance.
  *  `hintId` is the line beside the board that says what a tap on a dish does. */
-function boardNode(info, hintId, { all = false, tabs = true, brief = false } = {}) {
+function boardNode(info, hintId, { all = false, tabs = true, brief = false, picker = false } = {}) {
   const id = `board-${++boards}`;
   const root = document.createDocumentFragment();
   const groups = [...new Set(info.menu.map((dish) => dish.category))];
-  if (tabs) root.append(...boardTabs(info, id, groups, hintId, all));
+  const offers = info.promotions.length && !brief ? offersGroup(offersNode(info), `${id}-offers`) : null;
+  if (picker) root.append(...boardPicker(info, id, groups, hintId));
+  else if (tabs) root.append(...boardTabs(info, id, groups, hintId, all, offers));
   else root.append(wholeMenu(info, id, groups, hintId));
-  if (info.promotions.length && !brief) {
-    const offers = el("ul", "board-offers");
-    offers.setAttribute("aria-label", "Mã khuyến mãi");
-    for (const promo of info.promotions) {
-      const offer = el("li", "offer");
-      offer.append(el("span", "offer-code", promo.code), el("span", "offer-text", promo.description));
-      offers.append(offer);
-    }
-    root.append(offers);
-  }
+  if (offers) root.append(offers);
   return root;
 }
 
-/** Every group under its own small heading, flowing down columns like a printed menu. */
-function wholeMenu(info, id, groups, hintId) {
+/** The restaurant's codes, chalked along the bottom of the board. */
+function offersNode(info) {
+  const offers = el("ul", "board-offers");
+  offers.setAttribute("aria-label", "Mã khuyến mãi");
+  for (const promo of info.promotions) {
+    const offer = el("li", "offer");
+    offer.append(el("span", "offer-code", promo.code), el("span", "offer-text", promo.description));
+    offers.append(offer);
+  }
+  return offers;
+}
+
+/** "V vừa · L lớn": what the side column's size initials stand for, for a group that has
+ *  dishes in two sizes; null otherwise. Shown only where those initials are. */
+function sizeNote(dishes, tag = "span") {
+  const sizes = [...new Set(dishes.filter((dish) => dish.prices.length > 1).flatMap((dish) => dish.prices.map((p) => p.size ?? "")))];
+  if (!sizes.length) return null;
+  return el(tag, "size-note", sizes.map((size) => `${size.charAt(0)} ${size.toLowerCase()}`).join(" · "));
+}
+
+/** Every group under its own small heading, flowing down columns like a printed menu. A group
+ *  stays whole in its column; `offers`, when given, follow as one more group, filling the
+ *  room a short last column leaves. */
+function wholeMenu(info, id, groups, hintId, offers = null) {
   const flow = el("div", "board-groups");
   groups.forEach((group, index) => {
     const section = el("div", "board-group");
-    const title = el("h3", "board-group-title", CATEGORIES[group] ?? group);
+    const dishes = info.menu.filter((dish) => dish.category === group);
+    const title = el("h3", "board-group-title");
+    title.append(el("span", "", CATEGORIES[group] ?? group));
     title.id = `${id}-group-${index}`;
+    const note = sizeNote(dishes);
+    if (note) title.append(note);
     const list = el("ul", "board-list");
     list.setAttribute("aria-labelledby", title.id);
-    list.append(...info.menu.filter((dish) => dish.category === group).map((dish) => dishNode(dish, hintId)));
+    list.append(...dishes.map((dish) => dishNode(dish, hintId)));
     section.append(title, list);
     flow.append(section);
   });
+  if (offers) flow.append(offersGroup(offers, `${id}-group-offers`));
   return flow;
+}
+
+/** The codes under their own small heading, like a group of dishes. */
+function offersGroup(offers, titleId) {
+  const section = el("div", "board-group board-group-offers");
+  const title = el("h3", "board-group-title", "Khuyến mãi");
+  title.id = titleId;
+  offers.removeAttribute("aria-label");
+  offers.setAttribute("aria-labelledby", title.id);
+  section.append(title, offers);
+  return section;
 }
 
 const ALL = "*";
 
 /** One group of dishes at a time: a tab list and the panel it controls. With `all`, a first
  *  tab "Tất cả" shows the whole menu at once, and opens selected. */
-function boardTabs(info, id, groups, hintId, all = false) {
+function boardTabs(info, id, groups, hintId, all = false, offers = null) {
   const tabs = el("div", "board-tabs");
   tabs.setAttribute("role", "tablist");
   tabs.setAttribute("aria-label", "Nhóm món");
@@ -689,7 +772,8 @@ function boardTabs(info, id, groups, hintId, all = false) {
   panel.setAttribute("role", "tabpanel");
   // One view per tab, built once; a tab shows its own and hides the others.
   const lists = new Map();
-  if (all) lists.set(ALL, wholeMenu(info, id, groups, hintId));
+  // The whole menu carries the codes among its groups; the board's own row is for the others.
+  if (all) lists.set(ALL, wholeMenu(info, id, groups, hintId, offers && offersNode(info)));
   for (const group of groups) {
     const list = el("ul", "board-list");
     list.append(...info.menu.filter((dish) => dish.category === group).map((dish) => dishNode(dish, hintId)));
@@ -704,6 +788,7 @@ function boardTabs(info, id, groups, hintId, all = false) {
       if (selected) panel.setAttribute("aria-labelledby", tab.id);
     }
     for (const [key, list] of lists) list.hidden = key !== group;
+    if (offers && all) offers.hidden = group === ALL;
   };
   [...lists.keys()].forEach((group, index) => {
     const label = group === ALL ? "Tất cả" : (CATEGORIES[group] ?? group);
@@ -730,6 +815,54 @@ function boardTabs(info, id, groups, hintId, all = false) {
   });
   show(all ? ALL : groups[0]);
   return [tabs, panel];
+}
+
+/** The side column scrolls on its own on a short screen: its last rows fade while more is
+ *  below them. */
+const sideBoard = () => els.sideBoardBody.closest(".board");
+function markSideCut() {
+  const board = sideBoard();
+  board.classList.toggle("is-cut", board.scrollTop + board.clientHeight < board.scrollHeight - 2);
+}
+sideBoard().addEventListener("scroll", markSideCut, { passive: true });
+new ResizeObserver(markSideCut).observe(els.sideBoardBody);
+window.addEventListener("resize", markSideCut);
+
+/** The narrow side column's filter: one line, the groups in a drop-down, the whole menu first. */
+function boardPicker(info, id, groups, hintId) {
+  const views = new Map([[ALL, wholeMenu(info, id, groups, hintId)]]);
+  for (const group of groups) {
+    const dishes = info.menu.filter((dish) => dish.category === group);
+    const list = el("ul", "board-list");
+    list.setAttribute("aria-label", CATEGORIES[group] ?? group);
+    list.append(...dishes.map((dish) => dishNode(dish, hintId)));
+    const view = el("div", "board-view");
+    const note = sizeNote(dishes, "p");
+    if (note) view.append(note);
+    view.append(list);
+    views.set(group, view);
+  }
+  const select = el("select", "board-select");
+  select.id = `${id}-picker`;
+  select.setAttribute("aria-label", "Nhóm món");
+  for (const key of views.keys()) {
+    const option = el("option", "", key === ALL ? "Tất cả các nhóm" : (CATEGORIES[key] ?? key));
+    option.value = key;
+    select.append(option);
+  }
+  const panel = el("div", "board-panel");
+  panel.append(...views.values());
+  const show = (key) => {
+    for (const [k, view] of views) view.hidden = k !== key;
+  };
+  select.addEventListener("change", () => {
+    show(select.value);
+    markSideCut();
+  });
+  show(ALL);
+  const field = el("div", "board-picker");
+  field.append(select);
+  return [field, panel];
 }
 
 /** "88 Nguyễn Đình Chiểu, Quận 1": the address without the parts that start "Phường" or "TP". */
@@ -770,7 +903,7 @@ function renderRestaurant(info) {
 function renderBoard() {
   if (!restaurant) return;
   els.boardBody.replaceChildren(boardNode(restaurant, "board-hint", { all: true }));
-  els.sideBoardBody.replaceChildren(boardNode(restaurant, "side-menu-hint", { tabs: false, brief: true }));
+  els.sideBoardBody.replaceChildren(boardNode(restaurant, "side-menu-hint", { all: true, brief: true, picker: true }));
   els.sideMenuHint.textContent = canPick() ? "Bấm món để thêm vào tin nhắn" : "Bấm Trò chuyện mới để đặt món";
 }
 
@@ -819,10 +952,12 @@ async function loadStatus() {
 const last = state.messages.at(-1);
 if (last?.role === "customer" && !state.ended) {
   state.messages.push({ role: "error", text: "Dạ trang vừa tải lại khi em đang trả lời, anh/chị bấm Gửi lại giúp em nhé.", retry: last.text, retryId: last.id });
+  state.suggestions = []; // they answered the reply before this message
   save();
 }
 renderMessages();
 renderPad();
+renderReplies();
 if (state.ended) end();
 fitInput();
 loadStatus();

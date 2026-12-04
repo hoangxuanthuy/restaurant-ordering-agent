@@ -215,8 +215,10 @@ test("chat: the turn limit ends the conversation, and the reply says so", async 
   const { chat } = service({ maxTurns: 2 });
   const first = await chat.chat(undefined, "Chào");
   assert.equal(first.ended, false);
+  assert.ok(Array.isArray(first.suggestions), "a reply carries its suggested replies");
   const second = await chat.chat(first.sessionId, "Chào");
   assert.equal(second.ended, true);
+  assert.deepEqual(second.suggestions, [], "an ended conversation suggests nothing");
   assert.equal(second.limits.turnsLeft, 0);
   await rejects(chat.chat(first.sessionId, "Chào"), "limit_reached");
   assert.ok(closed.includes(`web-${first.sessionId}`), "its agent is closed at once");
