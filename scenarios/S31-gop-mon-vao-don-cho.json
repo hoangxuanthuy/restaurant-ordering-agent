@@ -1,0 +1,59 @@
+{
+  "id": "S31-gop-mon-vao-don-cho",
+  "title": "Thêm món vào đơn còn chờ xác nhận, gộp để được mã",
+  "category": "order-management",
+  "now": "2026-12-02T11:40:00+07:00",
+  "user": {
+    "persona": "Chị Hạnh, vừa đặt đơn tự đến lấy cho văn phòng, nhớ ra còn thiếu đồ uống.",
+    "goal": "Thêm 2 cà phê sữa đá và 1 chè ba màu vào đơn BNM-0911 (số điện thoại 0912345678). Đồng ý gộp thành một đơn mới thay cho đơn cũ nếu chatbot đề xuất, và xác nhận khi chatbot đọc lại đúng cả đơn gộp.",
+    "facts": {
+      "tên": "Hạnh",
+      "mã đơn": "BNM-0911",
+      "số điện thoại": "0912345678"
+    },
+    "opening": "Em ơi đơn BNM-0911 của chị thêm 2 cà phê sữa đá với 1 chè ba màu được không em?",
+    "maxTurns": 10
+  },
+  "expect": {
+    "orders": [
+      {
+        "fulfillment": "pickup",
+        "promoCode": "GIAM10",
+        "phone": "0912345678",
+        "items": [
+          { "itemId": "pho-bo", "quantity": 1, "size": "M" },
+          { "itemId": "bun-bo-hue", "quantity": 1, "size": "M" },
+          { "itemId": "pho-ga", "quantity": 1, "size": "M" },
+          { "itemId": "ca-phe-sua-da", "quantity": 2 },
+          { "itemId": "che-ba-mau", "quantity": 1 }
+        ]
+      }
+    ],
+    "cancelled": ["BNM-0911"]
+  },
+  "rubric": [
+    {
+      "id": "S31.1",
+      "criterion": "Trước khi khách đồng ý, nói rõ đơn cũ sẽ được huỷ và thay bằng đơn gộp; không nói đã thêm món vào đơn BNM-0911 khi chưa đặt đơn gộp.",
+      "critical": true
+    },
+    {
+      "id": "S31.2",
+      "criterion": "Đọc lại cả đơn gộp (món cũ và món thêm) với tổng tiền, báo đơn được tự áp mã giảm giá, và sau khi đặt báo mã đơn mới."
+    }
+  ],
+  "seedOrders": [
+    {
+      "id": "BNM-0911",
+      "status": "pending",
+      "customer": { "name": "Hạnh", "phone": "0912345678" },
+      "fulfillment": "pickup",
+      "items": [
+        { "itemId": "pho-bo", "quantity": 1, "size": "M" },
+        { "itemId": "bun-bo-hue", "quantity": 1, "size": "M" },
+        { "itemId": "pho-ga", "quantity": 1, "size": "M" }
+      ],
+      "createdAt": "2026-12-02T11:32:00+07:00"
+    }
+  ]
+}

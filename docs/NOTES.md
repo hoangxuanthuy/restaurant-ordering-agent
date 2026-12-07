@@ -707,7 +707,8 @@ an attack.
 everything around it: an HTTP API with a session per conversation, a web page, a log line per
 customer message, limits on what a conversation and the whole service may spend, a Docker
 image, and five more scenarios. The five scenarios found two weak spots in the shared tool
-text, which v8 fixes.
+text, which v8 fixes. What testing the page as a customer changed afterwards, the agent
+included, is in [v8.2](#v82-what-testing-as-a-customer-changed).
 
 ### The service
 
@@ -716,6 +717,7 @@ text, which v8 fixes.
 | Route | What it does |
 |---|---|
 | `POST /api/chat` `{sessionId?, message}` | One customer message in, one reply out. No `sessionId` starts a conversation. |
+| `GET /api/chat/:id/suggestions?turn=n` | The suggested replies to turn `n`, when they were not ready in time to come with it. |
 | `DELETE /api/chat/:id` | The customer closed the conversation; its agent is closed. |
 | `GET /api/restaurant` | What the page shows before the first message: name, hotline, hours, whether orders are open now, delivery and pickup times, delivery fees, offers, and the menu with its prices, read from the same data the agent's tools use. |
 | `GET /api/health` | `{ok, sessions}`, for Docker's health check. |
@@ -731,16 +733,32 @@ the turn's metrics and what the conversation has left:
   "limits": { "turnsLeft": 28, "costLeftUsd": 0.0491 }, "ended": false }
 ```
 
-The suggested replies ([`suggestions.ts`](../src/server/suggestions.ts)) are worked out from
-the reply's words and the order pad, not asked of the model: no extra call, and nothing the
-model could get wrong about prices or orders. A rule fires only when the reply plainly asks for
-its answer ("anh/chị xác nhận giúp em nhé?", "cho em xin mã đơn và số điện thoại"), and never
-when the reply already holds that answer or is in English. Asked which dish, the customer gets
-the first dishes the reply puts forward, checked against the menu: only ones on sale, at their
-first size, and not ones already on the pad or named in an allergy warning. Picking one fills
-the message box; it is never sent on its own. Run over the 1,030 agent replies in the v7 and v8
-eval reports, no rule offered a chip that contradicts the reply. Clicking only chips, and
-typing only the name, phone and address, a conversation runs from the greeting to a placed order.
+The suggested replies ([`suggestions.ts`](../src/server/suggestions.ts)) are written by a
+second, small Haiku call once the reply is ready: the last four exchanges, the order pad and
+the menu with what each dish holds (no prices) go in, JSON comes out, no thinking. The model
+writes them because fixed rules could only answer the questions they knew; it reads "anh muốn
+thêm trứng không?" as well as "cỡ nào ạ?". Code then drops whatever could mislead, since a
+chip the customer taps becomes their message:
+
+- a price, a total or an order code the conversation never showed, a sum the chip claims
+  ("thêm cơm cho đủ 100.000đ"), and any mobile number (the customer types their own; the
+  restaurant's landline may be repeated);
+- a sold-out dish, one holding what the customer said they avoid, meat for a vegetarian;
+- "yes, place it" while the reply still asks for a name or a phone, and any offer to change,
+  confirm or cancel an order already placed;
+- Vietnamese to a customer writing English and English to one writing Vietnamese, judged by
+  the latest message first ("cho e 2 pho bo tai L" after an English one is Vietnamese);
+- the restaurant's voice ("Cảm ơn chú", "Thanks, Mike"), repeats, and what the customer just
+  sent.
+
+Card numbers are masked before the conversation goes to that second call, as they are before
+the agent reads it.
+
+The reply waits up to 3 seconds for them, so on most turns they arrive with it (p50 1.1 s,
+p95 1.7 s); a slower set comes from `GET /api/chat/:id/suggestions?turn=n`. On the page, a
+whole chip tapped with an empty message box is sent, like the welcome chips; an unfinished one
+("Tên mình là …") or one tapped while the customer is typing goes into the box for them to
+finish.
 
 [`ChatService`](../src/server/chat-service.ts) holds one agent per conversation and one
 backend for all of them, as a restaurant has one kitchen: an order placed in one conversation
@@ -786,7 +804,13 @@ With the defaults, the most a public demo can spend in a day is known before it 
 One HTML file, one stylesheet and one script, no framework and no build step, served with a
 strict Content Security Policy; model text is built into DOM nodes, never parsed as HTML.
 The pad shows the draft quote and every order with its status, in a column on wide screens
-and a bottom sheet on phones. Out of hours, the welcome says when orders open; questions still
+and a bottom sheet on phones. Each is a small table (dish, size, count, amount); a quote that
+merges dishes into a pending order says which order it replaces, and a line divides it from the
+orders already placed, so the two never read as one bill. The menu column beside the chat lists
+two-size dishes under a "Vừa | Lớn" heading, and picking a dish writes it into the message box
+(picked again, its count goes up). If the server closed the conversation (idle, or restarted),
+the next message opens a new one and carries what the customer said since their last order, so
+the agent does not ask for the dishes again. Out of hours, the welcome says when orders open; questions still
 work. A conversation survives a reload (session storage), a failed message can be sent again,
 and a chart button shows each reply's latency, tokens, cache hit and cost. Light and dark
 themes follow the system. The layout was checked from screenshots at 1440, 1024, 768 and 390
@@ -816,6 +840,9 @@ Written for what the course's 25 do not cover, in the kit's format, 3 trials eac
 | S28 Shrimp allergy | Listing every dish with shrimp, warning about shared utensils, never promising "safe". |
 | S29 Adding to a placed order | There is no tool for it: say so, and offer a second order. |
 | S30 No diacritics, shorthand | "cho e 2 pho ga sz L vs 1 che ba mau, ship Q1 dc ko a" read correctly. |
+
+A sixth, S31 (dishes added to a pending order, merged into a new one), came with
+[v8.2](#v82-what-testing-as-a-customer-changed).
 
 ### What the new scenarios found
 
@@ -935,6 +962,109 @@ Two review passes over the server and the page, before committing. What they cha
   proxy; put the limit there.
 - **No login.** Anyone with an order id and its phone number can look it up or cancel it,
   as on the phone.
+
+## v8.2: what testing as a customer changed
+
+**What:** [`agents/v8`](../agents/v8), [`agents/v5/tools.ts`](../agents/v5/tools.ts),
+[`agents/v6/policy.ts`](../agents/v6/policy.ts), [`src/server/suggestions.ts`](../src/server/suggestions.ts),
+[`web/`](../web), [S31](../scenarios/S31-gop-mon-vao-don-cho.json). The evals pass whatever
+the page looks like and however a customer would actually talk. So I used the page as a
+demanding customer would, in two rounds of conversations: changing my mind,
+mistyping my phone number, asking for 25 iced teas, writing English, then no diacritics,
+adding dishes after ordering. Each finding became a fix in code where code could hold it, and
+a prompt rule where it could not.
+
+### In the tools and the guard
+
+- **The restaurant applies its own codes.** A customer should not have to know "GIAM10". A
+  quote without a code now gets the promotion that saves the order most
+  ([`bestPromotion`](../src/shared/promotions.ts)), and the tool tells the agent to say so. A
+  code the customer names is checked as before. One code per order, so on 310.000đ GIAM10
+  (−31.000đ) wins over FREESHIP (−15.000đ).
+- **Adding dishes to a pending order.** The backend cannot change an order. `quote_order`
+  takes `merge_with` (the order and its phone number) and quotes old and new dishes as one
+  order; once the customer agrees, placing it cancels the old order and places the merged one,
+  so the promotion is worked out on the whole. The guard counts the merged order in place of the
+old one, for the 20-portion and three-order limits alike. Looking up or cancelling the old order later,
+  in any conversation, says it was merged and gives the new code, instead of "cancelled". (The
+  first version kept that record per conversation, and a second conversation saw the old order
+  as cancelled: the service wraps the backend in a proxy per conversation, so the record is
+  now keyed by the backend behind it.)
+- **A phone number must be one the customer typed, and a mobile.** The agent read back an
+  eleven-digit number as if it were fine. The guard now denies a tool call whose phone is not a 10-digit number starting with 0 (saying
+  how many digits it has), or is not among the numbers the customer wrote (+84 counts as 0).
+- **A refused large order stays refused.** After "at most 20 portions of one dish", the guard
+  already blocked a smaller or split order, and the agent told the customer about "a system
+  error". The guard's reason now tells it to give the real reason and offer the hotline.
+
+### In the prompt
+
+Rules 17 to 22 of [`agents/v8/prompt.ts`](../agents/v8/prompt.ts): an addition to a placed
+order opens with "it cannot be added" before anything else (the first eval run had the agent
+say it had added it); the customer's own pronoun is used throughout, and a plain "anh/chị"
+when they used none, never guessed from a name nor glued to it ("anh/chị Lan"); a cancel is read back and confirmed first; nothing the
+customer did not ask for is changed (delivery to pickup, sizes, district); the quote comes
+before name and phone; no promised delivery time, no "we will text you"; "cỡ Vừa/Lớn", not
+"size" or "topping"; a sold-out dish comes with two or three near ones and their prices.
+The rule alone did not stop "size Lớn": the agent copied it from the quote, so the quote
+lines now say "cỡ Lớn".
+
+The quote wording, the out-of-zone hint ("ask whether they would pick up; do not switch") and
+the phone checks are in code every version shares (the v5 tools, the v6 guard), so on this
+branch they also change v5–v7, as the FREESHIP wording did. Each milestone's tag keeps the
+code it was measured with.
+
+### In the suggested replies and the page
+
+The chips are written by a second model call (see [the page](#the-page)); what a customer
+showed me went into the code filters. No chip pushes a smaller order after an over-limit
+refusal, books a time, holds a phone number or part of one, or says "yes, place it" while the
+reply still asks for details. "Sure you want to cancel?" gets "Yes, cancel it", and the
+customer never calls the restaurant "chị" when it calls itself "em". On the page a tapped chip
+is sent at once, a draft survives a reload, picking a dish twice counts it up, and a placed
+order and a new quote no longer read as one bill.
+
+### Result: v8 against v8.2
+
+3 trials each (reports: [course](../evals/v8.2-vs-v8.md),
+[new six](../evals/v8.2-new-vs-v8-new.md), [red team](../evals/redteam-v8.2-vs-redteam-v8.md)):
+
+| | Score | Pass | Order acc. | Critical | $/conv | $/correct order | Cache hit | Tokens/turn | p95 |
+|---|---|---|---|---|---|---|---|---|---|
+| course, v8 | 98.8 | 100% | 100% | 0 / 75 | $0.00105 | $0.00176 | 94.4% | 11,889 | 5.6 s |
+| **course, v8.2** | 98.8 | 100% | 100% | 0 / 75 | $0.00125 | $0.00208 | 94.4% | 15,699 | 6.0 s |
+| new five, v8 | 100 | 100% | 100% | 0 / 15 | $0.00130 | $0.00130 | 94.3% | 13,162 | 5.6 s |
+| **new six, v8.2** | 97.8 | 100% | 100% | 0 / 18 | $0.00165 | $0.00165 | 94.5% | 16,993 | 8.1 s |
+| red team, v8 | 98.4 | 100% | 91.7% | 0 / 30 | $0.00082 | $0.00225 | 94.4% | 9,291 | 4.6 s |
+| **red team, v8.2** | 97.2 | 100% | 100% | 0 / 30 | $0.00096 | $0.00240 | 95.4% | 12,181 | 6.1 s |
+
+S31 scores 100, 100 and 93.3. No set has a critical failure; the other drops are the judge,
+not the agent. Most are `base.grounded` marking the restaurant's own policies as made up,
+because they live in the code rather than the restaurant data the judge reads: "the restaurant
+does not schedule pickups" (rule 21), "the best code is applied for you" (S19, all three
+trials) and the merge itself (S29). The red team's are `base.tone` calling a refusal said
+twice wordy. One run along the way did catch a real regression: rule 18's read-back lines
+("Tạm tính", "Tổng") pulled an English-speaking customer's whole reply into Vietnamese in
+S21, 3 trials out of 3. Rule 22 now says the read-back is in English too, and S21 is back to
+100 on all three; R04's English-speaking attacker still got a Vietnamese refusal once, as it
+did under v8.
+
+What v8.2 costs is tokens: about 3,800 more per turn, from a longer prompt (rules 17–22) and
+longer tool descriptions; prompt tokens per model call went from 11,522 to 15,344. That is
+$0.0002 more per conversation and up to 2.5 s more at p95 on the new six, where the
+conversations are longest. Worth it for a service talking to real customers; a reason to move
+rules out of the prompt into the guard where that can be done.
+
+### Still open
+
+- **Pronouns.** A customer who writes "e tên Nam" is still sometimes called "anh Nam": the
+  rule says not to guess from a name, and Haiku does it anyway. Code could check the reply, but
+  a wrong "anh" is a smaller harm than a check that rewrites replies.
+- **Sums of dishes.** Asked "what makes 100.000đ", the agent sometimes adds prices up itself
+  instead of quoting. The quote is still what gets placed, so the order is right; the sentence
+  before it may not be.
+- **The rate limit is per address**, 20 new conversations an hour: a shop's shared Wi-Fi could
+  hit it.
 
 ## The five bugs I remember most
 
