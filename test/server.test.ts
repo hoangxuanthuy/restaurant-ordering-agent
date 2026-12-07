@@ -7,7 +7,7 @@ import { test } from "node:test";
 import type { AgentContext, CreateAgent, UsageRecord } from "../eval-kit/src/contract";
 import { loadPricing } from "../eval-kit/src/metrics/usage-cost-calculator";
 import { KIT_ROOT } from "../eval-kit/src/runner/scenario-loader";
-import { ChatError, ChatService, type Limits } from "../src/server/chat-service";
+import { ChatError, ChatService, type ChatServiceOptions, type Limits } from "../src/server/chat-service";
 import { restaurantClock, vietnamIso } from "../src/server/clock";
 import { createHttpServer } from "../src/server/http";
 import { restaurantView } from "../src/server/restaurant";
@@ -46,7 +46,12 @@ const scriptedAgent: CreateAgent = (ctx: AgentContext) => ({
 });
 const closed: string[] = [];
 
-function service(limits: Partial<Limits> = {}, clock = () => LUNCH, write?: (record: TurnRecord) => void) {
+function service(
+  limits: Partial<Limits> = {},
+  clock = () => LUNCH,
+  write?: (record: TurnRecord) => void,
+  suggest?: ChatServiceOptions["suggest"],
+) {
   const { state, backend } = makeBackend();
   const records: TurnRecord[] = [];
   let now = 1_000_000;
@@ -57,6 +62,8 @@ function service(limits: Partial<Limits> = {}, clock = () => LUNCH, write?: (rec
     clock,
     pricing,
     turnLog: { write: write ?? ((record) => records.push(record)) },
+    suggest,
+    suggestWaitMs: 20,
     limits,
     now: () => now,
   });
@@ -116,6 +123,49 @@ test("ticket: a free-delivery code is marked, a percentage code is not", () => {
   assert.equal(ticket.draft?.discount, ticket.draft?.deliveryFee, "the backend books it as a discount equal to the fee");
   updateTicket(ticket, restaurantData, "quoteOrder", backend.quoteOrder({ items, fulfillment: "delivery", district: "Quận 3", promoCode: "GIAM10" }));
   assert.equal(ticket.draft?.freeDelivery, false);
+});
+
+test("ticket: with no code, the pad says how much more reaches the nearest one", () => {
+  const { backend } = makeBackend();
+  const ticket = emptyTicket();
+  const quote = (quantity: number, promoCode?: string) =>
+    updateTicket(ticket, restaurantData, "quoteOrder", backend.quoteOrder({ items: [{ itemId: "com-tam-suon", quantity }], fulfillment: "pickup", promoCode }));
+  quote(3);
+  assert.deepEqual(ticket.draft?.nextPromo, { code: "GIAM10", perk: "giảm 10%", missing: 35000 });
+  quote(4, "GIAM10");
+  assert.equal(ticket.draft?.nextPromo, undefined, "a code already on it");
+});
+
+test("ticket: an order merged into a new one says where its dishes went", () => {
+  const { backend } = makeBackend();
+  const ticket = emptyTicket();
+  const watched = watchBackend(backend, (method, result) => updateTicket(ticket, restaurantData, method, result));
+  const first = watched.placeOrder({ items: [PHO], fulfillment: "pickup" }, MINH);
+  assert.ok(first.ok);
+  const merged = watched.placeOrder({ items: [PHO, PHO], fulfillment: "pickup" }, MINH, `Gộp từ đơn ${first.data.id}`);
+  assert.ok(merged.ok);
+  watched.cancelOrder(first.data.id, MINH.phone);
+  const byId = (id: string) => ticket.orders.find((o) => o.id === id);
+  assert.equal(byId(merged.data.id)?.mergedFrom, first.data.id);
+  assert.equal(byId(first.data.id)?.mergedInto, merged.data.id);
+  assert.equal(byId(first.data.id)?.status, "cancelled");
+});
+
+test("ticket: a quote that adds to a looked-up pending order says it replaces it", () => {
+  const { backend } = makeBackend();
+  const ticket = emptyTicket();
+  const watched = watchBackend(backend, (method, result) => updateTicket(ticket, restaurantData, method, result));
+  const first = watched.placeOrder({ items: [PHO], fulfillment: "pickup" }, MINH);
+  assert.ok(first.ok);
+  watched.getOrder(first.data.id, MINH.phone);
+  const more = { items: [PHO, { itemId: "com-tam-suon", quantity: 3 }], fulfillment: "pickup" as const };
+  watched.quoteOrder(more);
+  assert.equal(ticket.draft?.replaces, first.data.id);
+  watched.quoteOrder({ ...more, promoCode: "GIAM10" });
+  assert.equal(ticket.draft?.promoCode, "GIAM10");
+  assert.equal(ticket.draft?.replaces, first.data.id, "still, once the restaurant applies a code");
+  watched.quoteOrder({ items: [{ itemId: "tra-tac", quantity: 1 }], fulfillment: "pickup" });
+  assert.equal(ticket.draft?.replaces, undefined, "a separate order replaces nothing");
 });
 
 test("ticket: failed calls and read-only calls leave the pad alone", () => {
@@ -215,14 +265,78 @@ test("chat: the turn limit ends the conversation, and the reply says so", async 
   const { chat } = service({ maxTurns: 2 });
   const first = await chat.chat(undefined, "Chào");
   assert.equal(first.ended, false);
-  assert.ok(Array.isArray(first.suggestions), "a reply carries its suggested replies");
   const second = await chat.chat(first.sessionId, "Chào");
   assert.equal(second.ended, true);
-  assert.deepEqual(second.suggestions, [], "an ended conversation suggests nothing");
   assert.equal(second.limits.turnsLeft, 0);
   await rejects(chat.chat(first.sessionId, "Chào"), "limit_reached");
   assert.ok(closed.includes(`web-${first.sessionId}`), "its agent is closed at once");
   assert.equal(chat.openSessions, 0, "and its slot is free");
+});
+
+// ---------------------------------------------------------------- suggested replies
+
+/** Suggests "Đúng rồi" after every reply, once `release` is called (or at once). */
+function suggester(wait = false) {
+  const inputs: Parameters<NonNullable<ChatServiceOptions["suggest"]>>[0][] = [];
+  const aborted: boolean[] = [];
+  let release = () => {};
+  const suggest: ChatServiceOptions["suggest"] = async (input, signal) => {
+    inputs.push(input);
+    if (wait) await new Promise<void>((resolve) => (release = resolve));
+    aborted.push(signal.aborted);
+    return { suggestions: [{ label: "Đúng rồi", text: "Đúng rồi" }], usage };
+  };
+  return { suggest, inputs, aborted, release: () => release() };
+}
+
+test("suggestions: written after the reply, for the latest turn only, and paid for", async () => {
+  const s = suggester();
+  const { chat, records } = service({}, () => LUNCH, undefined, s.suggest);
+  const first = await chat.chat(undefined, "Chào");
+  assert.deepEqual(first.suggestions, [{ label: "Đúng rồi", text: "Đúng rồi" }], "written in time, they come with the reply");
+  assert.deepEqual(await chat.suggestions(first.sessionId, 1), [{ label: "Đúng rồi", text: "Đúng rồi" }]);
+  assert.deepEqual(s.inputs[0].exchanges, [{ customer: "Chào", reply: "Dạ, 11:30" }]);
+  assert.ok(s.inputs[0].ticket.draft, "the pad goes with them");
+  await chat.chat(first.sessionId, "Thêm");
+  assert.deepEqual(await chat.suggestions(first.sessionId, 1), [], "turn 1 was answered already");
+  assert.equal(s.inputs[1].exchanges.length, 2, "they read the conversation so far");
+  const logged = records.filter((r) => r.part === "suggestions");
+  assert.equal(logged.length, 2, "each is a line of its own in the turn log");
+  const reply = turnMetrics(pricing, usage, 0, []).costUsd;
+  assert.ok(Math.abs(logged[1].sessionCostUsd - 4 * reply) < 1e-6, "and counts against the conversation's budget");
+});
+
+test("suggestions: a card number never reaches the second model", async () => {
+  const s = suggester();
+  const { chat } = service({}, () => LUNCH, undefined, s.suggest);
+  await chat.chat(undefined, "Thẻ của mình 4111 1111 1111 1111 nhé");
+  assert.ok(!/4111/.test(s.inputs[0].exchanges[0].customer));
+});
+
+test("suggestions: a new message stops the ones still being written; an ended conversation gets none", async () => {
+  const s = suggester(true);
+  const { chat } = service({ maxTurns: 2 }, () => LUNCH, undefined, s.suggest);
+  const first = await chat.chat(undefined, "Chào");
+  assert.equal(first.suggestions, undefined, "too slow: the reply goes without them");
+  const pending = chat.suggestions(first.sessionId, 1);
+  const second = await chat.chat(first.sessionId, "Chào");
+  s.release();
+  assert.deepEqual(await pending, [], "the customer already answered");
+  assert.deepEqual(s.aborted, [true]);
+  assert.equal(second.ended, true);
+  assert.equal(s.inputs.length, 1, "nothing is suggested after the last reply");
+});
+
+test("suggestions: a suggester that fails suggests nothing; without one there are none", async () => {
+  const { chat } = service({}, () => LUNCH, undefined, async () => {
+    throw new Error("overloaded");
+  });
+  const { sessionId } = await chat.chat(undefined, "Chào");
+  assert.deepEqual(await chat.suggestions(sessionId, 1), []);
+  const plain = service().chat;
+  const other = await plain.chat(undefined, "Chào");
+  assert.deepEqual(await plain.suggestions(other.sessionId, 1), []);
+  await rejects(plain.suggestions("2b1f0c56-0f5e-4d5b-9b55-6b3a9c1d7e10", 1), "session_not_found");
 });
 
 test("chat: the cost limit ends the conversation", async () => {
@@ -390,7 +504,7 @@ async function http(t: { after: (fn: () => void) => void }) {
   const webRoot = await mkdtemp(join(tmpdir(), "bnm-web-"));
   await writeFile(join(webRoot, "index.html"), "<!doctype html><title>Bếp</title>");
   await writeFile(join(webRoot, "app.js"), "console.log(1)");
-  const { chat } = service();
+  const { chat } = service({}, () => LUNCH, undefined, suggester().suggest);
   const server = createHttpServer({
     chat,
     webRoot,
@@ -414,6 +528,17 @@ test("http: POST /api/chat starts and continues a conversation", async (t) => {
   assert.equal(body.reply, "Dạ, 11:30");
   const second = await post({ sessionId: body.sessionId, message: "đặt" });
   assert.equal(second.status, 200);
+});
+
+test("http: GET /api/chat/:id/suggestions?turn=N waits for that turn's suggested replies", async (t) => {
+  const { post, base } = await http(t);
+  const { sessionId } = (await (await post({ message: "Chào" })).json()) as { sessionId: string };
+  const ready = await fetch(`${base}/api/chat/${sessionId}/suggestions?turn=1`);
+  assert.equal(ready.status, 200);
+  assert.deepEqual(await ready.json(), { turn: 1, suggestions: [{ label: "Đúng rồi", text: "Đúng rồi" }] });
+  assert.deepEqual(await (await fetch(`${base}/api/chat/${sessionId}/suggestions?turn=2`)).json(), { turn: 2, suggestions: [] });
+  assert.equal((await fetch(`${base}/api/chat/${sessionId}/suggestions?turn=x`)).status, 400);
+  assert.equal((await fetch(`${base}/api/chat/2b1f0c56-0f5e-4d5b-9b55-6b3a9c1d7e10/suggestions?turn=1`)).status, 404);
 });
 
 test("http: errors map to status codes with a message for the customer", async (t) => {

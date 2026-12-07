@@ -2,9 +2,10 @@ import { randomUUID } from "node:crypto";
 import type { BackendState, RestaurantBackend } from "../../eval-kit/src/backend/restaurant-backend";
 import type { CreateAgent, RestaurantAgent, UsageRecord } from "../../eval-kit/src/contract";
 import type { PricingTable } from "../../eval-kit/src/metrics/usage-cost-calculator";
+import { maskCards } from "../shared/cards";
 import type { Clock } from "./clock";
 import { emptyTicket, type Ticket, updateTicket, watchBackend } from "./ticket";
-import { type Suggestion, suggestReplies } from "./suggestions";
+import type { Exchange, SuggestInput, SuggestResult, Suggestion } from "./suggestions";
 import { type TurnLog, type TurnMetrics, type TurnRecord, turnMetrics } from "./turn-log";
 
 /**
@@ -40,12 +41,13 @@ export interface ChatReply {
   sessionId: string;
   reply: string;
   ticket: Ticket;
-  /** Likely next messages for the customer to pick and finish; none once the conversation ended. */
-  suggestions: Suggestion[];
   turn: TurnMetrics & { number: number };
   limits: { turnsLeft: number; costLeftUsd: number };
   /** True when this reply used up a limit: the next message would be refused. */
   ended: boolean;
+  /** The replies suggested for this answer, when they were written in time to go with it;
+   *  otherwise `GET /api/chat/:id/suggestions` gives them once they are. */
+  suggestions?: Suggestion[];
 }
 
 export type ChatErrorCode =
@@ -86,6 +88,10 @@ interface Session {
   unclaimedUntil?: number;
   /** Backend calls of the turn in progress. */
   calls: { method: string; ok: boolean }[];
+  /** The latest messages each way, for the suggested replies. */
+  exchanges: Exchange[];
+  /** Suggested replies to the latest reply, being written or written. */
+  ideas?: { turn: number; suggestions: Promise<Suggestion[]>; stop: AbortController };
 }
 
 export interface ChatServiceOptions {
@@ -97,6 +103,16 @@ export interface ChatServiceOptions {
   clock: Clock;
   pricing: PricingTable;
   turnLog: TurnLog;
+  /**
+   * Writes the replies the customer may pick next (src/server/suggestions.ts). Starts once the
+   * agent has answered; left out, nothing is suggested.
+   */
+  suggest?: (input: SuggestInput, signal: AbortSignal) => Promise<SuggestResult>;
+  /**
+   * How long the reply waits for its suggestions, so both show at once (default 3 s; they
+   * take about 1.2 s). Past it the reply goes alone and the page asks for them after.
+   */
+  suggestWaitMs?: number;
   limits?: Partial<Limits>;
   /** For tests. */
   now?: () => number;
@@ -204,6 +220,8 @@ export class ChatService {
 
   async #turn(session: Session, message: string, fresh: boolean): Promise<ChatReply> {
     session.busy = true;
+    // A new message answers the reply before: its suggestions are no longer wanted.
+    session.ideas?.stop.abort();
     session.calls.length = 0;
     this.#options.state.now = this.#options.clock();
     const started = this.#now();
@@ -218,17 +236,19 @@ export class ChatService {
       const ended = this.#overLimit(session);
       // A spent conversation takes no more messages: free its agent now, not after the idle timeout.
       if (ended) await this.#retire(session).catch((error: unknown) => console.error("closing a spent conversation:", error));
+      else this.#suggest(session, turn, message, reply);
+      const suggestions = await this.#inTime(session.ideas?.turn === turn ? session.ideas.suggestions : undefined);
       return {
         sessionId: session.id,
         reply,
         ticket: structuredClone(session.ticket),
-        suggestions: ended ? [] : suggestReplies(reply, session.ticket, this.#options.state.data),
         turn: { number: turn, ...metrics },
         limits: {
           turnsLeft: Math.max(0, this.limits.maxTurns - session.turns),
           costLeftUsd: Math.max(0, Math.round((this.limits.maxCostUsd - session.costUsd) * 1e6) / 1e6),
         },
         ended,
+        ...(suggestions ? { suggestions } : {}),
       };
     } catch (error) {
       // What the model used before the turn failed or was aborted is still paid for.
@@ -246,6 +266,54 @@ export class ChatService {
   }
 
   /**
+   * The replies suggested for a turn's answer, once written: none when the turn is not the
+   * latest (the customer already sent another message) or nothing could be suggested.
+   */
+  async suggestions(sessionId: string, turn: number): Promise<Suggestion[]> {
+    const ideas = this.#find(sessionId).ideas;
+    return ideas?.turn === turn ? ideas.suggestions : [];
+  }
+
+  /** `pending`, if it settles within the wait; undefined otherwise. */
+  async #inTime<T>(pending: Promise<T> | undefined): Promise<T | undefined> {
+    if (!pending) return undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => resolve(undefined), this.#options.suggestWaitMs ?? 3000);
+    });
+    try {
+      return await Promise.race([pending, late]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  #suggest(session: Session, turn: number, customer: string, reply: string): void {
+    session.ideas?.stop.abort();
+    session.ideas = undefined;
+    // A second model reads these: card numbers are masked as they are for the agent (v6).
+    const masked = (text: string) => maskCards(text, () => "[số thẻ đã ẩn]");
+    session.exchanges = [...session.exchanges, { customer: masked(customer), reply: masked(reply) }].slice(-4);
+    const { suggest, state } = this.#options;
+    if (!suggest || this.#spentToday() >= this.limits.maxDailyCostUsd) return;
+    const input: SuggestInput = { exchanges: session.exchanges, ticket: structuredClone(session.ticket), data: state.data };
+    const stop = new AbortController();
+    const started = this.#now();
+    const suggestions = suggest(input, stop.signal).then(({ suggestions, usage }) => {
+      // Paid for like the reply: it counts against the conversation's and the day's budget.
+      const metrics = turnMetrics(this.#options.pricing, usage, this.#now() - started, []);
+      session.costUsd += metrics.costUsd;
+      this.#daySpentUsd += metrics.costUsd;
+      if (usage.length) this.#log(session, turn, metrics, undefined, "suggestions");
+      return stop.signal.aborted ? [] : suggestions;
+    }).catch((error: unknown) => {
+      console.error(`suggestions: ${error instanceof Error ? error.message : String(error)}`);
+      return [];
+    });
+    session.ideas = { turn, suggestions, stop };
+  }
+
+  /**
    * The customer closed the conversation. A turn still running is aborted: the customer has
    * left it (a new conversation, a closed tab). Unknown ids are ignored.
    */
@@ -253,6 +321,7 @@ export class ChatService {
     const session = this.#sessions.get(sessionId);
     if (!session) return;
     this.#sessions.delete(sessionId);
+    session.ideas?.stop.abort();
     if (session.openedBy) this.#openedBy.delete(session.openedBy);
     if (session.spent) return;
     try {
@@ -314,7 +383,7 @@ export class ChatService {
     this.#opening += 1;
     try {
       const agent = await createAgent({ backend: watched, now: state.now, conversationId: `web-${id}` });
-      const session: Session = { id, agent, ticket, calls, turns: 0, costUsd: 0, lastSeen: this.#now(), busy: false, spent: false };
+      const session: Session = { id, agent, ticket, calls, exchanges: [], turns: 0, costUsd: 0, lastSeen: this.#now(), busy: false, spent: false };
       this.#sessions.set(id, session);
       return session;
     } catch (error) {
@@ -343,11 +412,12 @@ export class ChatService {
     return this.#daySpentUsd;
   }
 
-  #log(session: Session, turn: number, metrics: TurnMetrics, error?: string): void {
+  #log(session: Session, turn: number, metrics: TurnMetrics, error?: string, part?: TurnRecord["part"]): void {
     const record: TurnRecord = {
       at: new Date(this.#now()).toISOString(),
       session: session.id,
       turn,
+      ...(part ? { part } : {}),
       ...metrics,
       sessionTurns: session.turns,
       sessionCostUsd: Math.round(session.costUsd * 1e6) / 1e6,

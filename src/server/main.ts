@@ -7,17 +7,19 @@
  * Settings (environment): PORT, HOST, AGENT (agent file), RESTAURANT_TIME ("live", "HH:MM" or
  * ISO), MAX_TURNS, MAX_COST_USD, MAX_DAILY_COST_USD, MAX_NEW_PER_HOUR, IDLE_MINUTES,
  * MAX_SESSIONS, TURN_LOG (file for the per-turn log, "" for stdout only), AGENT_LOG_DIR (folder
- * for the step and audit logs).
+ * for the step and audit logs), SUGGESTIONS ("off" for no suggested replies).
  */
 import { join } from "node:path";
 import { RestaurantBackend } from "../../eval-kit/src/backend/restaurant-backend";
 import { loadAgentModule } from "../../eval-kit/src/cli/load-agent-module";
 import { loadPricing } from "../../eval-kit/src/metrics/usage-cost-calculator";
 import { createBackendState, KIT_ROOT, loadRestaurantData } from "../../eval-kit/src/runner/scenario-loader";
+import { defaultClient } from "../shared/anthropic-client";
 import { ChatService, DEFAULT_LIMITS } from "./chat-service";
 import { restaurantClock } from "./clock";
 import { createHttpServer, defaultFontRoot } from "./http";
 import { restaurantView } from "./restaurant";
+import { suggestReplies } from "./suggestions";
 import { createTurnLog } from "./turn-log";
 
 const env = process.env;
@@ -50,6 +52,7 @@ const chat = new ChatService({
   state,
   clock,
   pricing,
+  suggest: env.SUGGESTIONS === "off" ? undefined : (input, signal) => suggestReplies(defaultClient(), input, signal),
   turnLog: createTurnLog(env.TURN_LOG === "" ? undefined : (env.TURN_LOG ?? join(REPO, "logs/turns.jsonl"))),
   limits: {
     maxTurns: number("MAX_TURNS", DEFAULT_LIMITS.maxTurns),
