@@ -45,6 +45,10 @@
   --pad-muted: #685f45;
   --bubble: #0b6e5f;
   --bubble-ink: #ffffff;
+  --bubble-soft: #ebf4f0;
+  --bubble-soft-line: #dae8e1;
+  --card: #ffffff;
+  --card-line: #d3ddd8;
   --chili: #c2361f;
   --focus: #0b6e5f;
   --board: #0d5b4f;
@@ -89,6 +93,10 @@
   --pad-muted: #b8ae8b;
   --bubble: #1d5c51;
   --bubble-ink: #eef6f3;
+  --bubble-soft: #213029;
+  --bubble-soft-line: #2d3f37;
+  --card: #1a2522;
+  --card-line: #33443e;
   --chili: #ec6a52;
   --focus: #5cccb4;
   --board: #134f44;
@@ -401,8 +409,9 @@ textarea {
   }
 }
 
+/* The pad's torn edge (5px of teeth) starts where the cards beside it do. */
 .pad-column {
-  padding: 1.5rem 0;
+  padding: calc(1.5rem + 5px) 0 1.5rem;
 }
 
 /* Before the first message: the welcome alone, in the middle; the order pad comes with the
@@ -422,25 +431,81 @@ textarea {
    pad on the right. */
 @media (width >= 84rem) {
   body:not(.is-welcome) .layout:has(> .menu-column:not([hidden])) {
-    grid-template-columns: 18.5rem minmax(0, 1fr) clamp(18rem, 22vw, 22.5rem);
+    grid-template-columns: 18.5rem minmax(0, 1fr) clamp(18rem, 24vw, 24rem);
     max-width: 100rem;
   }
   body:not(.is-welcome) .menu-column {
     display: block;
-    padding: 1.5rem 0 1rem;
+    padding: 1.5rem 0;
   }
 }
+/* A laptop or wider, in a conversation: the chat is a card of its own, like the menu and the
+   pad beside it, from under the header to the same bottom line as the menu card. Its messages
+   scroll inside it; the message box stays at the card's foot. */
+@media (width > 60rem) {
+  body:not(.is-welcome) .chat {
+    --chat-pad: clamp(1rem, 2.2vw, 1.75rem);
+    position: sticky;
+    top: 5.8125rem;
+    align-self: start;
+    height: calc(100dvh - 7.3125rem);
+    margin-block: 1.5rem;
+    border: 1px solid var(--card-line);
+    border-radius: 18px; /* the menu card's */
+    background: var(--card);
+    box-shadow: var(--shadow);
+    overflow: hidden;
+  }
+  body:not(.is-welcome) .messages {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: var(--line) transparent;
+    padding: 1.5rem var(--chat-pad) 1.25rem;
+  }
+  body:not(.is-welcome) .dock {
+    position: relative;
+    margin-top: 0;
+    padding: 0.75rem var(--chat-pad) 1rem;
+    background: var(--card);
+  }
+  /* The list fades at an edge only while there is more past it: at the end the last message
+     shows whole, at the start the first. */
+  body:not(.is-welcome) .dock::before {
+    display: none;
+  }
+  body:not(.is-welcome) .messages {
+    --fade-top: 0rem;
+    --fade-end: 0rem;
+    -webkit-mask-image: linear-gradient(to bottom, transparent, #000 var(--fade-top), #000 calc(100% - var(--fade-end)), transparent);
+    mask-image: linear-gradient(to bottom, transparent, #000 var(--fade-top), #000 calc(100% - var(--fade-end)), transparent);
+  }
+  body:not(.is-welcome) .messages.is-cut {
+    --fade-end: 2rem;
+  }
+  body:not(.is-welcome) .messages.is-scrolled {
+    --fade-top: 1.5rem;
+  }
+  /* On the white card the quán's replies are a pale tint, the customer's the jade. */
+  body:not(.is-welcome) .chat .message-agent .bubble {
+    background: var(--bubble-soft);
+    border-color: var(--bubble-soft-line);
+  }
+}
+
 /* The side menu: sticky beside the chat, names and prices only, scrolling on its own when
    the screen is short. */
 /* The card runs down to the message box's bottom on every screen: the screen less the header
-   (4.3rem) and the column's padding. The list inside it scrolls when the screen is short; the
+   (4.3rem) and 1.5rem above and below. The list inside it scrolls when the screen is short; the
    card's frame stays put. */
 .board.board-side {
   position: sticky;
   top: 5.8125rem; /* where it starts: it stays put while the conversation scrolls */
   display: flex;
   flex-direction: column;
-  height: calc(100dvh - 6.8125rem);
+  height: calc(100dvh - 7.3125rem);
   margin-top: 0;
   padding: 1rem 0.75rem;
 }
@@ -491,9 +556,12 @@ textarea {
   font-weight: 500;
   cursor: pointer;
 }
+/* Focused (Chrome counts a click on a drop-down too): its own border turns cream and thicker,
+   one line, not a second ring around it. */
 .board-select:focus-visible {
-  outline: 2px solid var(--board-ink);
-  outline-offset: 2px;
+  outline: none;
+  border-color: var(--board-ink);
+  box-shadow: inset 0 0 0 1px var(--board-ink);
 }
 .board-select option {
   background: var(--board);
@@ -511,8 +579,18 @@ textarea {
 .board-side .price-plain {
   display: none;
 }
-.board-side .price-sized {
-  display: inline;
+/* Prices in columns, one a size, under the group's "Vừa  Lớn": a one-price dish sits in the
+   last column. Thousands only ("55.000"), as on a printed menu. */
+.board-side .price-sized,
+.board-side .size-note {
+  display: inline-flex;
+  justify-content: flex-end;
+  gap: 0.5rem;
+}
+.board-side .price-col {
+  min-width: 3.1rem;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 .board-side .board-body {
   flex: 1 1 auto;
@@ -578,7 +656,7 @@ textarea {
 .pad-column .pad-frame {
   --bleed: 1.75rem;
   position: sticky;
-  top: calc(5.5rem - var(--bleed));
+  top: calc(5.8125rem + 5px - var(--bleed));
   max-height: calc(100dvh - 7rem + 2 * var(--bleed));
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -834,6 +912,30 @@ body:not(.show-metrics) .message-meta {
   gap: 0.5rem;
   margin: 0 0 0.6rem;
 }
+/* They come a moment after the reply: they rise in one after another. */
+.replies > button.reply {
+  animation: reply-in 0.28s cubic-bezier(0.2, 0.7, 0.3, 1) both;
+  animation-delay: calc(var(--i, 0) * 50ms);
+}
+@keyframes reply-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+/* While they are written: quiet chip shapes with a slow sheen, nothing to press. */
+.reply.is-loading {
+  flex: none;
+  background: linear-gradient(100deg, var(--jade-wash) 30%, var(--surface) 50%, var(--jade-wash) 70%) 0 0 / 250% 100%;
+  opacity: 0.8;
+  cursor: default;
+  animation: reply-sheen 1.4s linear infinite;
+}
+@keyframes reply-sheen {
+  to {
+    background-position: -150% 0;
+  }
+}
 
 /* ---------------------------------------------------------------- the menu board */
 
@@ -1022,6 +1124,12 @@ button.dish-body {
   letter-spacing: 0.04em;
   text-align: center;
 }
+.offers-note {
+  margin: 0.5rem 0.5rem 0; /* lines up with the codes above */
+  text-wrap: pretty;
+  font-size: var(--text-xs);
+  opacity: 0.8;
+}
 .offer-text {
   color: var(--board-muted);
   text-wrap: pretty;
@@ -1104,7 +1212,6 @@ button.dish-body {
   gap: 0.5rem;
 }
 .board-side .size-note {
-  display: block;
   font-size: var(--text-xs);
   font-weight: 500;
   letter-spacing: 0;
@@ -1359,6 +1466,19 @@ button.dish-body {
   margin-top: 1rem;
   border-top: 2px dotted var(--pad-rule);
 }
+/* Between the quote being discussed and what is already ordered: a heading on a full rule, as
+   at the top of the pad, so the two never read as one bill. */
+.pad-divider {
+  margin-top: 1.5rem;
+  padding-top: 0.75rem;
+  border-top: 2px solid var(--pad-ink, currentColor);
+  font-size: var(--text-s);
+  font-weight: 600;
+  color: var(--pad-muted);
+}
+.pad-divider + .pad-section {
+  padding-top: 0.25rem;
+}
 
 .pad-section-head {
   display: flex;
@@ -1377,34 +1497,54 @@ button.dish-body {
   color: var(--pad-muted);
 }
 
-/* Each line sits on its own rule, like a ruled order pad. */
-.pad-lines {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-}
-.pad-line {
-  display: grid;
-  grid-template-columns: 1.75rem minmax(0, 1fr) auto;
-  gap: 0 0.5rem;
-  padding: 0.45rem 0;
-  border-bottom: 1px solid var(--pad-rule);
+/* The dishes: a ruled table, numbers in their own columns so they line up down the pad. */
+.pad-table {
+  width: 100%;
+  margin-top: 0.5rem;
+  border-collapse: collapse;
   font-size: var(--text-s);
   line-height: 1.4;
+  font-variant-numeric: tabular-nums;
 }
-.pad-qty,
-.pad-name {
-  font-weight: 600;
-}
-.pad-detail {
-  grid-column: 2 / 3;
+.pad-table th {
+  padding: 0 0 0.35rem;
+  border-bottom: 1px solid var(--pad-ink);
   color: var(--pad-muted);
   font-size: var(--text-xs);
+  font-weight: 600;
+  text-align: left;
+  white-space: nowrap;
 }
-.pad-price {
-  grid-row: 1;
-  grid-column: 3;
+.pad-table td {
+  padding: 0.5rem 0;
+  border-bottom: 1px solid var(--pad-rule);
+  vertical-align: top;
+}
+.pad-table .pad-no {
+  width: 1.9rem;
+  color: var(--pad-muted);
+}
+.pad-table .pad-qty {
+  width: 2rem;
+  padding-inline: 0.25rem;
+  text-align: center;
+  font-weight: 600;
+}
+.pad-table .pad-price {
+  width: 1%;
+  padding-left: 0.5rem;
   text-align: right;
+  white-space: nowrap;
+}
+.pad-dish {
+  display: block;
+  font-weight: 600;
+  text-wrap: pretty;
+}
+.pad-detail {
+  display: block;
+  color: var(--pad-muted);
+  font-size: var(--text-xs);
 }
 
 .pad-sums {
@@ -1423,6 +1563,29 @@ button.dish-body {
 .pad-sum dd {
   margin: 0;
   text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.pad-sum.saving :is(dt, dd) {
+  color: var(--jade);
+  font-weight: 600;
+}
+
+/* What a code did, or how close the order is to one. */
+.pad-promo {
+  margin-top: 0.75rem;
+  padding: 0.5rem 0.65rem;
+  border: 1px dashed var(--pad-muted);
+  border-radius: 6px;
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  color: var(--pad-ink);
+  text-wrap: pretty;
+}
+.pad-promo.is-applied {
+  border: 1px solid color-mix(in srgb, var(--jade) 35%, transparent);
+  background: color-mix(in srgb, var(--jade) 9%, transparent);
+  color: var(--jade);
+  font-weight: 600;
 }
 .pad-sum.total {
   margin-top: 0.4rem;
@@ -1460,7 +1623,7 @@ button.dish-body {
   transform: rotate(-6deg);
   opacity: 0.92;
 }
-.pad-order[data-status="cancelled"] :is(.pad-lines, .pad-sum:not(.total)) {
+.pad-order[data-status="cancelled"] :is(.pad-table, .pad-sum:not(.total)) {
   opacity: 0.55;
 }
 .pad-order[data-status="cancelled"] .pad-sum.total dd {

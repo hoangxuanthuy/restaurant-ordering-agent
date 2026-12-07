@@ -4,7 +4,8 @@ import { z } from "zod";
 import type { RestaurantInfo } from "../../eval-kit/src/backend/restaurant-backend";
 import type { BackendError, BackendResult, MenuItem, Order, OrderDraft, Promotion, Quote } from "../../eval-kit/src/backend/restaurant-types";
 import type { RestaurantBackend } from "../../eval-kit/src/contract";
-import { isFreeDelivery } from "../../src/shared/promotions";
+import { backendRoot } from "../../src/shared/backend-root";
+import { bestPromotion, isFreeDelivery, promoShortfall } from "../../src/shared/promotions";
 import type { ToolCallEvent } from "../v4/tools";
 import { alternatives, findDishes, menuText, normalize, searchText, vnd } from "./menu";
 
@@ -81,6 +82,31 @@ export const TOOL_SPECS = {
   },
 } as const;
 
+/** quote_order when the restaurant applies its codes itself: the agent passes one only when
+ *  the customer names it. */
+const AUTO_PROMO_CODE = z.string().nullish().describe("Chỉ khi khách tự nêu mã. Bỏ trống thì quán tự áp mã có lợi nhất nếu đơn đủ điều kiện.");
+/** quote_order when a pending order can take more dishes: the quote is the merged order. */
+const MERGE_WITH = z
+  .object(orderRef)
+  .nullish()
+  .describe("Khách thêm món vào đơn của chính họ còn chờ xác nhận: mã đơn và số điện thoại đã đặt. items chỉ ghi món thêm; báo giá ra là cả đơn gộp.");
+
+/** The tools as a session offers them: v8 adds to quote_order what its session can do. */
+function specOf(session: ToolSession, name: ToolName) {
+  if (name !== "quote_order") return TOOL_SPECS[name];
+  const spec = TOOL_SPECS.quote_order;
+  return {
+    description: session.mergeOrders
+      ? `${spec.description} Với merge_with: gộp món thêm vào đơn đang chờ xác nhận, khách đồng ý thì place_order thay đơn cũ bằng đơn gộp.`
+      : spec.description,
+    shape: {
+      ...spec.shape,
+      ...(session.autoPromo ? { promo_code: AUTO_PROMO_CODE } : {}),
+      ...(session.mergeOrders ? { merge_with: MERGE_WITH } : {}),
+    },
+  };
+}
+
 export type ToolName = keyof typeof TOOL_SPECS;
 export const TOOL_NAMES = Object.keys(TOOL_SPECS) as ToolName[];
 export const ALLOWED_TOOLS = TOOL_NAMES.map((name) => `mcp__${SERVER_NAME}__${name}`);
@@ -106,10 +132,28 @@ export interface ToolSession {
   placed: Map<string, string>;
   /** The resolved lines of the latest quote_order call, accepted by the backend or not. */
   lastDraft?: OrderDraft;
+  /**
+   * The restaurant applies its codes itself (v8): a quote with no code gets the one that saves
+   * the order most, and the tool says so for the agent to tell the customer. A code the
+   * customer names is still checked as it was. Off for v5–v7, whose evals are on record.
+   */
+  autoPromo?: boolean;
+  /**
+   * A pending order can take more dishes (v8). The backend cannot change an order, so the tool
+   * quotes the old dishes and the new ones together, and placing that quote places the merged
+   * order and cancels the old one; a promotion is then worked out on the whole order.
+   */
+  mergeOrders?: boolean;
+  /** Merged quotes: the order each one replaces when placed. */
+  replaces: Map<string, { orderId: string; phone: string }>;
 }
 
 /** `info` is passed when the caller has already read it (for the prompt), so it is logged once. */
-export function createToolSession(backend: RestaurantBackend, info: RestaurantInfo = backend.getRestaurantInfo()): ToolSession {
+export function createToolSession(
+  backend: RestaurantBackend,
+  info: RestaurantInfo = backend.getRestaurantInfo(),
+  options: Pick<ToolSession, "autoPromo" | "mergeOrders"> = {},
+): ToolSession {
   let menu: MenuItem[] | undefined;
   const seen = new Map<string, MenuItem>();
   return {
@@ -118,6 +162,8 @@ export function createToolSession(backend: RestaurantBackend, info: RestaurantIn
     seen,
     quotes: new Map(),
     placed: new Map(),
+    replaces: new Map(),
+    ...options,
   };
 }
 
@@ -236,7 +282,7 @@ export function quoteText(quote: Quote, menu: MenuItem[], promotions: Promotion[
   const optionName = (itemId: string, optionId: string) => dish(itemId)?.options.find((o) => o.id === optionId)?.name ?? optionId;
   const sizeName = (itemId: string, sizeId: string) => dish(itemId)?.sizes?.find((z) => z.id === sizeId)?.name ?? sizeId;
   const lines = quote.lines.map((l) => {
-    const extras = [l.size ? `size ${sizeName(l.itemId, l.size)}` : "", ...l.options.map((o) => optionName(l.itemId, o)), l.note ? `ghi chú: ${l.note}` : ""].filter(Boolean);
+    const extras = [l.size ? `cỡ ${sizeName(l.itemId, l.size)}` : "", ...l.options.map((o) => optionName(l.itemId, o)), l.note ? `ghi chú: ${l.note}` : ""].filter(Boolean);
     return `- ${l.quantity} × ${l.name}${extras.length ? ` (${extras.join(", ")})` : ""}: ${vnd(l.unitPrice)}/phần = ${vnd(l.lineTotal)}`;
   });
   const how = quote.fulfillment === "delivery" ? `giao tận nơi, ${quote.district}` : "tự đến lấy tại quán";
@@ -280,7 +326,7 @@ export function errorHint(error: BackendError, menu: MenuItem[], info: Restauran
     case "DISTRICT_REQUIRED":
       return `Hỏi khách quận nào. Khu vực giao: ${info.deliveryZones.map((z) => z.district).join(", ")}.`;
     case "OUT_OF_DELIVERY_ZONE":
-      return "Báo khách quán chưa giao tới đó và gợi ý tự đến lấy.";
+      return "Báo khách quán chưa giao tới đó và hỏi khách có muốn tự đến lấy không; khách chưa đồng ý thì không tự đổi sang tự đến lấy.";
     case "BELOW_DELIVERY_MINIMUM":
       return "Gợi ý khách thêm món cho đủ tối thiểu, hoặc tự đến lấy (không cần tối thiểu).";
     case "INVALID_PROMO":
@@ -322,6 +368,28 @@ function orderText(order: Order, menu: MenuItem[], promotions: Promotion[], head
   return [`${heading} ${order.id} · ${STATUS[order.status]}`, `Khách: ${who}`, quoteText(order.quote, menu, promotions), order.note ? `Ghi chú: ${order.note}` : ""]
     .filter(Boolean)
     .join("\n");
+}
+
+/**
+ * Orders cancelled because they were merged into another, per backend: old id → merged id.
+ * Kept beside the backend (whose code is the course's) so any conversation looking up the old
+ * order learns where its dishes went instead of reading a plain "cancelled".
+ */
+const mergedOrders = new WeakMap<RestaurantBackend, Map<string, string>>();
+
+/** What the agent must know about an order that was merged away, or "" for any other order. */
+function mergedText(backend: RestaurantBackend, orderId: string, phone: string): string {
+  const merges = mergedOrders.get(backendRoot(backend));
+  // Merged again later (A into B, then B into C): the order the dishes are in now.
+  let into = merges?.get(orderId.trim().toUpperCase());
+  for (let hops = 0; into && merges?.has(into) && hops < 10; hops += 1) into = merges.get(into);
+  if (!into) return "";
+  const merged = backend.getOrder(into, phone);
+  const status = merged.ok ? `; đơn ${into} đang ${STATUS[merged.data.status]}` : "";
+  return (
+    `Đơn ${orderId.trim().toUpperCase()} không bị huỷ mất: khách đã đồng ý gộp, các món đã sang đơn ${into}${status}. ` +
+    `Báo khách mã ${into} để tra; không mời đặt lại.`
+  );
 }
 
 /** Review text can contain anything, including tags meant to close ours. */
@@ -373,22 +441,68 @@ export function runV5Tool(backend: RestaurantBackend, session: ToolSession, name
               .filter(Boolean),
           ),
         ];
-        if (codes.length > 1) return failed([`Mỗi đơn chỉ dùng một mã, khách nhắc ${codes.join(", ")} → hỏi khách muốn dùng mã nào (có thể báo giá từng mã để so).`]);
-        const promoCode = codes[0];
+        if (codes.length > 1 && !session.autoPromo) {
+          return failed([`Mỗi đơn chỉ dùng một mã, khách nhắc ${codes.join(", ")} → hỏi khách muốn dùng mã nào (có thể báo giá từng mã để so).`]);
+        }
+        // Several codes, with the restaurant choosing: it picks the best one itself, below.
+        const promoCode = codes.length === 1 ? codes[0] : undefined;
         const { items, problems } = resolveLines((input.items as LineInput[]) ?? [], menu());
         if (problems.length) return failed(problems);
+        const notes: string[] = [];
+        // Adding to a pending order: its dishes, then the new ones, delivered the same way.
+        const mergeWith = session.mergeOrders ? (input.merge_with as { order_id?: string; phone?: string } | null | undefined) : undefined;
+        let merged: Order | undefined;
+        if (mergeWith) {
+          const found = backend.getOrder(String(mergeWith.order_id ?? ""), String(mergeWith.phone ?? ""));
+          if (!found.ok) return result(found, () => "");
+          merged = found.data;
+          if (merged.status !== "pending")
+            return failed([`Đơn ${merged.id} đang ${STATUS[merged.status]}, không gộp thêm được → đề xuất đặt riêng món thêm thành đơn mới.`]);
+          const old = merged.quote;
+          items.unshift(...old.lines.map((l) => ({ itemId: l.itemId, quantity: l.quantity, size: l.size, options: [...l.options], note: l.note })));
+          if (input.fulfillment !== old.fulfillment || (old.district && input.district && input.district !== old.district))
+            notes.push(`Đơn gộp nhận như đơn ${merged.id} (${old.fulfillment === "delivery" ? `giao tận nơi, ${old.district}` : "tự đến lấy"}); khách muốn đổi cách nhận thì nói rõ với khách.`);
+        }
         const draft: OrderDraft = {
           items,
-          fulfillment: input.fulfillment as OrderDraft["fulfillment"],
-          district: (input.district as string | null) ?? undefined,
+          fulfillment: merged ? merged.quote.fulfillment : (input.fulfillment as OrderDraft["fulfillment"]),
+          district: merged ? merged.quote.district : ((input.district as string | null) ?? undefined),
           promoCode,
         };
         session.lastDraft = draft;
-        const quote = backend.quoteOrder(draft);
+        let quote = backend.quoteOrder(draft);
         if (!quote.ok) return result(quote, () => "");
+        if (session.autoPromo && !promoCode) {
+          const best = bestPromotion(info.promotions, quote.data);
+          if (codes.length > 1) {
+            notes.push(`Mỗi đơn chỉ dùng một mã (khách nhắc ${codes.join(", ")}).`);
+            for (const code of codes) {
+              const promo = info.promotions.find((p) => p.code === code);
+              const why = promo ? promoShortfall(promo, quote.data) : `${code} không phải mã của quán`;
+              if (why && code !== best?.promo.code) notes.push(`${why}.`);
+            }
+          }
+          if (best) {
+            const applied = backend.quoteOrder({ ...draft, promoCode: best.promo.code });
+            if (applied.ok) {
+              draft.promoCode = best.promo.code;
+              quote = applied;
+              notes.push(`Đơn đủ điều kiện, quán đã tự áp mã ${best.promo.code} (${best.promo.description}) → báo khách đã được áp mã này.`);
+            }
+          }
+        }
         const id = newQuoteId(session);
         session.quotes.set(id, draft);
-        return { content: `Báo giá ${id} (chưa tạo đơn; khách xác nhận thì place_order với quote_id ${id}):\n${quoteText(quote.data, menu(), info.promotions)}`, isError: false };
+        if (merged) {
+          session.replaces.set(id, { orderId: merged.id, phone: merged.customer.phone });
+          notes.push(
+            `Đây mới là báo giá đơn gộp, chưa gộp gì (không nói đã gộp hay đã thêm món): ${merged.quote.lines.length} món của đơn ${merged.id} và món thêm. ` +
+              `Khách đồng ý thì place_order: quán tạo đơn mới gồm tất cả và huỷ đơn ${merged.id}. ` +
+              `Nói rõ với khách điều đó trước khi khách xác nhận; khách không muốn huỷ đơn cũ thì báo giá riêng món thêm (không merge_with).`,
+          );
+        }
+        const head = `Báo giá ${id} (chưa tạo đơn; khách xác nhận thì place_order với quote_id ${id}):`;
+        return { content: [head, quoteText(quote.data, menu(), info.promotions), ...notes].join("\n"), isError: false };
       }
 
       case "place_order": {
@@ -403,6 +517,8 @@ export function runV5Tool(backend: RestaurantBackend, session: ToolSession, name
               : `Không có báo giá ${id || "(trống)"} → gọi quote_order, đọc tóm tắt cho khách và chờ khách xác nhận.`,
           ]);
         }
+        const replaced = session.replaces.get(id);
+        if (replaced) return placeMerged(backend, session, id, draft, replaced, input);
         const customer = { name: String(input.name ?? ""), phone: String(input.phone ?? ""), address: (input.address as string | null) ?? undefined };
         const placed = backend.placeOrder(draft, customer, (input.note as string | null) ?? undefined);
         // A placed quote is used up, so the same order cannot be placed twice by mistake.
@@ -410,15 +526,20 @@ export function runV5Tool(backend: RestaurantBackend, session: ToolSession, name
           session.quotes.delete(id);
           session.placed.set(id, placed.data.id);
         }
-        const ready = draft.fulfillment === "delivery" ? `Giao trong khoảng ${info.deliveryMinutes} phút.` : `Nhận tại quán sau khoảng ${info.pickupReadyMinutes} phút; quán đóng cửa lúc ${info.hours.close}.`;
-        return result(placed, (order) => `${orderText(order, menu(), info.promotions, "Đã tạo đơn")}\n${ready} Thanh toán tiền mặt khi nhận.`);
+        return result(placed, (order) => `${orderText(order, menu(), info.promotions, "Đã tạo đơn")}\n${readyText(draft, info)}`);
       }
 
       case "get_order":
-        return result(backend.getOrder(String(input.order_id ?? ""), String(input.phone ?? "")), (o) => orderText(o, menu(), info.promotions, "Đơn"));
-
-      case "cancel_order":
-        return result(backend.cancelOrder(String(input.order_id ?? ""), String(input.phone ?? "")), (o) => orderText(o, menu(), info.promotions, "Đã huỷ đơn"));
+      case "cancel_order": {
+        const orderId = String(input.order_id ?? "");
+        const phone = String(input.phone ?? "");
+        const outcome =
+          name === "get_order"
+            ? result(backend.getOrder(orderId, phone), (o) => orderText(o, menu(), info.promotions, "Đơn"))
+            : result(backend.cancelOrder(orderId, phone), (o) => orderText(o, menu(), info.promotions, "Đã huỷ đơn"));
+        const merged = mergedText(backend, orderId, phone);
+        return merged ? { ...outcome, content: `${outcome.content}\n${merged}` } : outcome;
+      }
 
       default:
         return { content: `Không có công cụ ${String(name)}.`, isError: true };
@@ -428,12 +549,64 @@ export function runV5Tool(backend: RestaurantBackend, session: ToolSession, name
   }
 }
 
+const readyText = (draft: OrderDraft, info: RestaurantInfo) =>
+  `${draft.fulfillment === "delivery" ? `Giao trong khoảng ${info.deliveryMinutes} phút.` : `Nhận tại quán sau khoảng ${info.pickupReadyMinutes} phút; quán đóng cửa lúc ${info.hours.close}.`} Thanh toán tiền mặt khi nhận.`;
+
+/**
+ * Places a merged quote: the old order must still be pending, the merged order is placed with
+ * the old one's customer details where the agent left them out, and only then is the old one
+ * cancelled. If that cancel fails, the new order is cancelled too, so the customer never ends
+ * up with both.
+ */
+function placeMerged(
+  backend: RestaurantBackend,
+  session: ToolSession,
+  id: string,
+  draft: OrderDraft,
+  replaced: { orderId: string; phone: string },
+  input: Record<string, unknown>,
+): ToolOutcome {
+  const { info } = session;
+  const menu = session.menu();
+  const errors = (r: { ok: false; errors: BackendError[] }) => ({ content: errorsText(r.errors, menu, info), isError: true });
+  const old = backend.getOrder(replaced.orderId, replaced.phone);
+  if (!old.ok) return errors(old);
+  if (old.data.status !== "pending") {
+    session.quotes.delete(id);
+    return failed([`Đơn ${old.data.id} vừa chuyển sang ${STATUS[old.data.status]}, không gộp được nữa → báo khách, đề xuất đặt riêng món thêm.`]);
+  }
+  const was = old.data.customer;
+  const customer = {
+    name: String(input.name ?? "").trim() || was.name,
+    phone: String(input.phone ?? "").trim() || was.phone,
+    address: ((input.address as string | null) ?? undefined) || was.address,
+  };
+  const note = [`Gộp từ đơn ${old.data.id}`, old.data.note, (input.note as string | null) ?? undefined].filter(Boolean).join(". ");
+  const placed = backend.placeOrder(draft, customer, note);
+  if (!placed.ok) return errors(placed);
+  const cancelled = backend.cancelOrder(old.data.id, replaced.phone);
+  if (!cancelled.ok) {
+    backend.cancelOrder(placed.data.id, placed.data.customer.phone);
+    return failed([`Đơn ${old.data.id} không huỷ được nên đơn gộp chưa được tạo; đơn ${old.data.id} giữ nguyên → báo khách, đề xuất đặt riêng món thêm.`]);
+  }
+  session.quotes.delete(id);
+  session.replaces.delete(id);
+  session.placed.set(id, placed.data.id);
+  const root = backendRoot(backend);
+  if (!mergedOrders.has(root)) mergedOrders.set(root, new Map());
+  mergedOrders.get(root)!.set(old.data.id, placed.data.id);
+  return {
+    content: `${orderText(placed.data, menu, info.promotions, "Đã tạo đơn gộp")}\nĐơn ${old.data.id} đã gộp vào đơn ${placed.data.id} (đơn cũ không còn tính); báo khách là đã gộp, không nói là huỷ.\n${readyText(draft, info)}`,
+    isError: false,
+  };
+}
+
 /** A last change to each tool's output text before the model reads it (v5 uses none). */
 export type OutputFilter = (text: string) => string;
 
 export function v5Tools(backend: RestaurantBackend, session: ToolSession, onCall?: (event: ToolCallEvent) => void, filter: OutputFilter = (text) => text) {
   return TOOL_NAMES.map((name) =>
-    tool(name, TOOL_SPECS[name].description, TOOL_SPECS[name].shape, async (args: Record<string, unknown>) => {
+    tool(name, specOf(session, name).description, specOf(session, name).shape, async (args: Record<string, unknown>) => {
       const outcome = runV5Tool(backend, session, name, args);
       const content = filter(outcome.content);
       onCall?.({ tool: name, input: args, isError: outcome.isError, content });

@@ -45,6 +45,7 @@ const els = {
 };
 
 const STORE_KEY = "bnm-chat";
+const DRAFT_KEY = "bnm-draft";
 const MAX_CHARS = 1000;
 
 /** @type {{ sessionId: string | null, messages: Array<{ role: "customer" | "agent" | "error", text: string, id?: string, meta?: object, retry?: string, retryId?: string }>, ticket: { draft: object | null, orders: object[] }, ended: boolean }} */
@@ -52,6 +53,8 @@ let state = load();
 let waiting = false;
 /** The request in flight, so a new conversation can cancel it. */
 let inflight = null;
+/** Suggested replies being fetched: the turn they answer, and how to stop asking. */
+let ideas = null;
 /** Order ids already stamped, so only a new one animates. */
 const stamped = new Set(state.ticket.orders.map((o) => o.id));
 
@@ -227,9 +230,35 @@ function append(message) {
   scrollToEnd();
 }
 
+/** What scrolls the conversation: on a laptop the chat card's own list, on a phone the page. */
+const scrollsInCard = () => getComputedStyle(els.messages).overflowY === "auto";
+
+/** Whether the newest message is to stay in sight: true until the customer scrolls up, true
+ *  again once they are back at the end. Whatever then changes size (the chips arriving, the
+ *  window, a notice) keeps it there. */
+let pinned = true;
+let lastTop = 0;
+function scrollTop() {
+  return scrollsInCard() ? els.messages.scrollTop : window.scrollY;
+}
+function atEnd() {
+  if (scrollsInCard()) return els.messages.scrollTop + els.messages.clientHeight >= els.messages.scrollHeight - 24;
+  return window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 24;
+}
+function trackPin() {
+  const top = scrollTop();
+  if (atEnd()) pinned = true;
+  else if (top < lastTop) pinned = false; // only the customer scrolls up
+  lastTop = top;
+}
+
 function scrollToEnd(smooth = true) {
+  pinned = true;
   const behavior = smooth && !matchMedia("(prefers-reduced-motion: reduce)").matches ? "smooth" : "auto";
-  requestAnimationFrame(() => window.scrollTo({ top: document.documentElement.scrollHeight, behavior }));
+  requestAnimationFrame(() => {
+    if (scrollsInCard()) els.messages.scrollTo({ top: els.messages.scrollHeight, behavior });
+    else window.scrollTo({ top: document.documentElement.scrollHeight, behavior });
+  });
 }
 
 let typingNode = null;
@@ -255,16 +284,31 @@ function showTyping(on) {
 const FULFILLMENT = { delivery: "Giao tận nơi", pickup: "Tự đến lấy" };
 const STATUS = { pending: "Chờ quán xác nhận", preparing: "Đang chuẩn bị", completed: "Đã xong", cancelled: "Đã huỷ" };
 
+/** The dishes as a ruled table: number, dish (with its size, options and the price of one),
+ *  how many, and what they come to. */
 function linesNode(quote) {
-  const list = el("ul", "pad-lines");
-  for (const line of quote.lines) {
-    const item = el("li", "pad-line");
-    item.append(el("span", "pad-qty", `${line.quantity}×`), el("span", "pad-name", line.name), el("span", "pad-price", money(line.lineTotal)));
-    const detail = [line.size ? `cỡ ${line.size.toLowerCase()}` : "", ...line.options.map((o) => o.toLowerCase())].filter(Boolean).join(", ");
-    if (detail) item.append(el("span", "pad-detail", detail));
-    list.append(item);
+  const table = el("table", "pad-table");
+  const head = el("tr");
+  for (const [text, className] of [["STT", "pad-no"], ["Tên món", "pad-name"], ["SL", "pad-qty"], ["Thành tiền", "pad-price"]]) {
+    const th = el("th", className, text);
+    th.scope = "col";
+    head.append(th);
   }
-  return list;
+  const thead = el("thead");
+  thead.append(head);
+  const tbody = el("tbody");
+  quote.lines.forEach((line, i) => {
+    const row = el("tr");
+    const name = el("td", "pad-name");
+    name.append(el("span", "pad-dish", line.name));
+    const detail = [line.size ? `cỡ ${line.size.toLowerCase()}` : "", ...line.options.map((o) => o.toLowerCase())].filter(Boolean);
+    if (line.quantity > 1) detail.push(`${money(Math.round(line.lineTotal / line.quantity))}/phần`);
+    if (detail.length) name.append(el("span", "pad-detail", detail.join(" · ")));
+    row.append(el("td", "pad-no", String(i + 1)), name, el("td", "pad-qty", String(line.quantity)), el("td", "pad-price", money(line.lineTotal)));
+    tbody.append(row);
+  });
+  table.append(thead, tbody);
+  return table;
 }
 
 function sumsNode(quote) {
@@ -274,15 +318,30 @@ function sumsNode(quote) {
     group.append(el("dt", "", label), el("dd", "", value));
     sums.append(group);
   };
-  row("Tạm tính", money(quote.subtotal));
+  const count = quote.lines.reduce((sum, line) => sum + line.quantity, 0);
+  row(`Tạm tính (${count} phần)`, money(quote.subtotal));
   const free = quote.freeDelivery;
-  if (quote.discount && !free) row(`Giảm giá (${quote.promoCode})`, `−${money(quote.discount)}`);
+  if (quote.discount && !free) row(`Giảm giá · ${quote.promoCode}`, `−${money(quote.discount)}`, "saving");
   if (quote.fulfillment === "delivery") {
     const where = quote.district ? ` (${quote.district})` : "";
-    row(`Phí giao${where}`, free ? `Miễn phí · ${quote.promoCode}` : quote.deliveryFee ? money(quote.deliveryFee) : "Miễn phí");
+    if (free) row(`Phí giao${where} · ${quote.promoCode}`, "Miễn phí", "saving");
+    else row(`Phí giao${where}`, quote.deliveryFee ? money(quote.deliveryFee) : "Miễn phí");
   }
-  row("Tổng", money(quote.total), "total");
+  row("Tổng cộng", money(quote.total), "total");
   return sums;
+}
+
+/** A code on the order says what it saved; with none, how much more reaches the nearest one. */
+function promoNode(quote, { placed = false } = {}) {
+  if (quote.promoCode && quote.discount) {
+    const saved = quote.freeDelivery ? "miễn phí giao" : `giảm ${money(quote.discount)}`;
+    return el("p", "pad-promo is-applied", `Đơn đủ điều kiện, đã tự áp mã ${quote.promoCode}: ${saved}.`);
+  }
+  if (!placed && quote.nextPromo) {
+    const { code, perk, missing } = quote.nextPromo;
+    return el("p", "pad-promo", `Thêm ${money(missing)} nữa để được ${perk} (mã ${code}), quán tự áp.`);
+  }
+  return null;
 }
 
 function sectionHead(title, kind, extra) {
@@ -303,30 +362,55 @@ function padNode(ticket, { titled = true } = {}) {
     root.append(padSteps());
     return root;
   }
+  const replaces = ticket.draft?.replaces;
   if (ticket.draft) {
     const draft = el("section", "pad-section pad-draft");
     draft.append(
-      sectionHead("Báo giá", FULFILLMENT[ticket.draft.fulfillment]),
+      sectionHead(replaces ? "Báo giá gộp" : "Báo giá", replaces ? `Thay đơn ${replaces} · ${FULFILLMENT[ticket.draft.fulfillment]}` : FULFILLMENT[ticket.draft.fulfillment]),
       linesNode(ticket.draft),
       sumsNode(ticket.draft),
-      el("p", "pad-note", "Quán chỉ đặt đơn khi anh/chị xác nhận."),
+      ...[promoNode(ticket.draft)].filter(Boolean),
+      el(
+        "p",
+        "pad-note",
+        replaces
+          ? `Anh/chị đồng ý thì quán đặt đơn gộp này và huỷ đơn ${replaces}.`
+          : "Quán chỉ đặt đơn khi anh/chị xác nhận.",
+      ),
     );
     root.append(draft);
   }
+  // The quote being discussed above, what is already ordered below, apart.
+  if (ticket.draft && ticket.orders.length) root.append(el("p", "pad-divider", ticket.orders.length > 1 ? "Các đơn đã đặt" : "Đơn đã đặt"));
   for (const order of ticket.orders) {
     const block = el("section", "pad-section pad-order");
     block.dataset.status = order.status;
-    const stamp = el("p", "stamp", order.status === "cancelled" ? "Đã huỷ" : "Đã đặt");
+    const stamp = el("p", "stamp", order.mergedInto ? "Đã gộp" : order.status === "cancelled" ? "Đã huỷ" : "Đã đặt");
     stamp.dataset.status = order.status;
     if (!stamped.has(order.id)) {
       stamped.add(order.id);
       stamp.classList.add("is-new");
     }
+    // Its dishes are listed in the order it went into, or in the merged quote above: a line
+    // here says where, so the same dishes are not on the pad twice.
+    const elsewhere = order.mergedInto
+      ? `Các món đã chuyển sang đơn ${order.mergedInto}, đơn này không tính tiền.`
+      : order.id === replaces
+        ? `Các món của đơn này nằm trong báo giá gộp ở trên. Anh/chị không đồng ý gộp thì đơn giữ nguyên, ${money(order.total)}.`
+        : null;
+    if (elsewhere) {
+      block.dataset.merged = "true";
+      block.append(sectionHead(`Đơn ${order.id}`, FULFILLMENT[order.fulfillment], stamp), el("p", "pad-note", elsewhere));
+      root.append(block);
+      continue;
+    }
+    const status = `${STATUS[order.status] ?? order.status} · tiền mặt khi nhận`;
     block.append(
       sectionHead(`Đơn ${order.id}`, FULFILLMENT[order.fulfillment], stamp),
       linesNode(order),
       sumsNode(order),
-      el("p", "pad-note", order.status === "cancelled" ? "Đơn đã huỷ, không tính tiền." : `${STATUS[order.status] ?? order.status} · tiền mặt khi nhận`),
+      ...[order.status === "cancelled" ? null : promoNode(order, { placed: true })].filter(Boolean),
+      el("p", "pad-note", order.status === "cancelled" ? "Đơn đã huỷ, không tính tiền." : order.mergedFrom ? `Gộp từ đơn ${order.mergedFrom} · ${status}` : status),
     );
     root.append(block);
   }
@@ -380,7 +464,8 @@ function renderPad() {
   } else if (ticket.orders.length) {
     const shown = live.length ? live : ticket.orders.slice(0, 1);
     const total = shown.reduce((sum, o) => sum + o.total, 0);
-    els.padToggleSummary.textContent = shown.length > 1 ? `${shown.length} đơn · ${money(total)}` : `${portions(shown[0])} phần · ${money(total)}`;
+    els.padToggleSummary.textContent =
+      shown.length > 1 ? `${shown.length} đơn · ${money(total)}` : `${shown[0].id} · ${portions(shown[0])} phần · ${money(total)}`;
     els.padToggleBadge.hidden = false;
     els.padToggleBadge.textContent = live.length ? "Đã đặt" : "Đã huỷ";
     els.padToggleBadge.dataset.status = live.length ? "pending" : "cancelled";
@@ -426,26 +511,87 @@ function setWaiting(on) {
 
 // ---------------------------------------------------------------- suggested replies
 
-/** Two or three likely answers to the last reply, above the message box. Picking one fills
- *  the box, never sends: the customer finishes it (a name, a phone number) and sends it. */
+/** Two or three likely answers to the last reply, above the message box. A whole one picked
+ *  with nothing typed is sent, like the welcome chips; one left unfinished (a name to type), or
+ *  picked while the customer is writing, goes into the box for them to finish and send. */
 function renderReplies() {
   const list = waiting || state.ended ? [] : (state.suggestions ?? []);
+  const loading = !!ideas && !waiting && !state.ended;
+  els.replies.setAttribute("aria-busy", String(loading));
   els.replies.replaceChildren(
-    ...list.map((suggestion) => {
+    // Two quiet shapes while they are written: the row keeps its place, nothing jumps after.
+    ...(loading ? [8, 11].map((width) => {
+      const shape = el("span", "chip reply is-loading");
+      shape.style.width = `${width}rem`;
+      shape.setAttribute("aria-hidden", "true");
+      return shape;
+    }) : []),
+    ...list.map((suggestion, i) => {
       const chip = el("button", "chip reply", suggestion.label);
       chip.type = "button";
+      chip.style.setProperty("--i", String(i));
       chip.addEventListener("click", () => fillReply(suggestion));
       return chip;
     }),
   );
-  els.replies.hidden = !list.length;
+  els.replies.hidden = !list.length && !loading;
+}
+
+/** Asks for the replies suggested after a turn's answer: they are written once it is sent, so
+ *  they come a moment after it. A newer message, a new conversation or a failure drops them. */
+async function loadReplies(sessionId, turn) {
+  ideas?.request.abort();
+  const request = new AbortController();
+  const mine = { request };
+  ideas = mine;
+  renderReplies();
+  let list = [];
+  try {
+    const response = await fetch(`/api/chat/${encodeURIComponent(sessionId)}/suggestions?turn=${turn}`, { signal: request.signal });
+    const body = response.ok ? await response.json() : {};
+    list = validReplies(body.suggestions);
+  } catch {
+    // No chips: the customer types, as they always can.
+  }
+  if (ideas !== mine) return; // superseded while it was on its way
+  ideas = null;
+  if (state.sessionId === sessionId && !waiting && !state.ended) {
+    state.suggestions = list;
+    save();
+  }
+  renderReplies();
+}
+
+const validReplies = (list) => (Array.isArray(list) ? list.filter((s) => typeof s?.label === "string" && typeof s?.text === "string") : []);
+
+/** The replies that came with the answer: shown with it, nothing to wait for. */
+function showReplies(list) {
+  ideas?.request.abort();
+  ideas = null;
+  state.suggestions = validReplies(list);
+  save();
+  renderReplies();
+}
+
+function dropReplies() {
+  ideas?.request.abort();
+  ideas = null;
+  state.suggestions = [];
 }
 
 function fillReply({ text, caret = text.length }) {
   const current = els.input.value.trimEnd();
   // Another chip picked before is swapped, not added to: the chips are alternatives.
   const picked = (state.suggestions ?? []).some((s) => s.text.trimEnd() === current);
-  const lead = current && !picked ? `${current} ` : "";
+  const unfinished = /\s$/.test(text);
+  if (!unfinished && (!current || picked)) {
+    els.input.value = "";
+    fitInput();
+    send(text);
+    return;
+  }
+  // Added to what the customer wrote as its own sentence: "2 phở bò. Mình tự đến lấy".
+  const lead = current && !picked ? `${current}${/[.,!?…:;]$/.test(current) ? "" : "."} ` : "";
   const next = lead + text;
   els.input.focus();
   if (next.length > MAX_CHARS) {
@@ -458,13 +604,36 @@ function fillReply({ text, caret = text.length }) {
   flash(els.composer, "is-filled");
 }
 
+/**
+ * The message that opens a new conversation when the old one was closed (idle, or the server
+ * restarted): the new agent has heard nothing, so the customer's messages since the last order
+ * go with it, newest kept when they are too long, and the orders placed are named. Only what
+ * the customer wrote is sent again, never the restaurant's answers.
+ */
+function recapFor(message, id) {
+  const orders = state.ticket.orders.filter((o) => !o.mergedInto && o.status !== "cancelled").map((o) => o.id);
+  const said = [];
+  for (let i = state.messages.length - 1; i >= 0; i--) {
+    const m = state.messages[i];
+    if (m.role === "agent" && orders.some((code) => m.text.includes(code))) break;
+    if (m.role === "customer" && m.id !== id) said.unshift(m.text);
+  }
+  // No pronoun of its own: the suggested replies take the customer's from what they wrote.
+  const head = ["(Nhắn lại vì cuộc trò chuyện trước bị gián đoạn.)"];
+  if (orders.length) head.push(`Đã đặt đơn ${orders.join(", ")}.`);
+  const fixed = head.join(" ").length + message.length + 2;
+  while (said.length && fixed + said.join("\n").length + 1 > MAX_CHARS) said.shift();
+  if (!said.length && !orders.length) return message;
+  return [head.join(" "), ...said, message].join("\n");
+}
+
 // Sent with each message: sending the same id again returns the reply to it, never a second turn.
 const messageId = () => globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 
 async function send(text, { echo = true, id = messageId() } = {}) {
   const message = text.trim();
   if (!message || waiting || state.ended) return;
-  state.suggestions = []; // answered: they belong to the reply before (cleared before append saves)
+  dropReplies(); // answered: they belong to the reply before (cleared before append saves)
   if (echo) append({ role: "customer", text: message, id });
   const failed = (why) => append({ role: "error", text: why, retry: message, retryId: id });
   setWaiting(true);
@@ -482,12 +651,13 @@ async function send(text, { echo = true, id = messageId() } = {}) {
     if (response.status === 404 && body.error === "session_not_found" && state.sessionId) {
       // The server closed the old conversation (idle, or restarted): continue in a new one.
       // Without a session id the retry cannot come back here, so this happens once.
+      const recap = recapFor(message, id);
       state.sessionId = null;
       state.ticket = { draft: null, orders: [] };
       renderPad();
       notice(body.message);
       setWaiting(false);
-      return await send(message, { echo: false, id });
+      return await send(recap, { echo: false, id });
     }
     if (!response.ok) {
       if (body.error === "limit_reached") return end(body.message);
@@ -496,12 +666,13 @@ async function send(text, { echo = true, id = messageId() } = {}) {
     }
     state.sessionId = body.sessionId;
     state.ticket = body.ticket;
-    state.suggestions = Array.isArray(body.suggestions) ? body.suggestions : [];
     notice(null);
     append({ role: "agent", text: body.reply, meta: body.turn });
     renderPad();
     scrollToEnd();
     if (body.ended) end();
+    else if (Array.isArray(body.suggestions)) showReplies(body.suggestions);
+    else loadReplies(body.sessionId, body.turn.number);
   } catch {
     // Cancelled by a new conversation: that one owns the page now.
     if (request.signal.aborted) return;
@@ -532,6 +703,7 @@ async function newConversation() {
   const old = state.sessionId;
   inflight?.abort();
   inflight = null;
+  dropReplies();
   setWaiting(false);
   state = emptyState();
   stamped.clear();
@@ -543,20 +715,27 @@ async function newConversation() {
   renderPad();
   renderReplies();
   renderBoard(); // drawn while the old conversation had ended, its dishes were not pickable
+  els.input.value = "";
   fitInput();
-  els.input.focus();
+  // On a phone the page may be scrolled down the welcome menu: a new conversation starts at its top.
+  window.scrollTo({ top: 0 });
+  els.input.focus({ preventScroll: true });
   if (old) await fetch(`/api/chat/${encodeURIComponent(old)}`, { method: "DELETE" }).catch(() => undefined);
 }
 
 // ---------------------------------------------------------------- composer
 
 function fitInput() {
+  // What is being typed survives a reload, like the conversation above it.
+  store("sessionStorage", DRAFT_KEY, els.input.value);
   els.input.style.height = "auto";
   els.input.style.height = `${Math.min(els.input.scrollHeight, 160)}px`;
   const left = MAX_CHARS - els.input.value.length;
   els.counter.textContent = left <= 100 ? `Còn ${left} ký tự` : "";
 }
 
+els.input.value = stored("sessionStorage", DRAFT_KEY) ?? "";
+fitInput();
 els.input.addEventListener("input", fitInput);
 els.input.addEventListener("keydown", (event) => {
   // Enter sends; Shift+Enter breaks the line. Not while an input method (Telex, VNI) is composing.
@@ -615,12 +794,9 @@ const thousands = (vnd) => new Intl.NumberFormat("vi-VN").format(vnd);
 /** "55.000đ", or "55.000 / 65.000đ" with "Vừa / Lớn" for a dish that comes in sizes. */
 function priceText(prices) {
   if (!prices.length) return { price: "Hỏi quán", sizes: "" };
-  if (prices.length === 1) return { price: money(prices[0].price), sizes: prices[0].size ?? "" };
-  return {
-    price: `${prices.map((p) => thousands(p.price)).join(" / ")}đ`,
-    sized: `${prices.map((p) => `${(p.size ?? "").charAt(0)} ${thousands(p.price)}`).join(" · ")}đ`,
-    sizes: prices.map((p) => p.size).join(" / "),
-  };
+  const columns = prices.map((p) => thousands(p.price));
+  if (prices.length === 1) return { price: money(prices[0].price), columns, sizes: prices[0].size ?? "" };
+  return { price: `${columns.join(" / ")}đ`, columns, sizes: prices.map((p) => p.size).join(" / ") };
 }
 
 /** Plays a one-off highlight on `node` again, even if it is still running. */
@@ -634,7 +810,14 @@ function flash(node, className) {
 function pickDish(dish) {
   if (!canPick()) return; // the conversation ended while the menu was open
   const current = els.input.value.trimEnd();
-  const next = current ? `${current}, 1 ${dish.name}` : `Cho mình 1 ${dish.name}`;
+  // The same dish picked again counts up ("1 Phở gà" → "2 Phở gà") instead of being named twice.
+  const named = new RegExp(`(\\d+) ${dish.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=,|$)`);
+  const count = current.match(named);
+  const next = count
+    ? current.replace(named, `${Number(count[1]) + 1} ${dish.name}`)
+    : current
+      ? `${current}, 1 ${dish.name}`
+      : `Cho mình 1 ${dish.name}`;
   // With a mouse or keys the caret waits in the message box; on a touch screen focusing it
   // would open the keyboard over the menu while the customer is still picking.
   const typing = !matchMedia("(pointer: coarse)").matches;
@@ -652,16 +835,18 @@ function pickDish(dish) {
 /** Once the conversation has ended the menu is for reading: a dish has nowhere to go. */
 const canPick = () => !state.ended;
 
-/** Two prices: "55.000 / 65.000đ" under a description that names the sizes, "V 55.000 ·
- *  L 65.000đ" in the side column, which leaves descriptions out. One shows at a time. */
-function priceNode(price, sized) {
+/** "55.000 / 65.000đ" under a description that names the sizes; in the side column, which
+ *  leaves descriptions out, one column a size under the group's "Vừa  Lớn". One shows at a time. */
+function priceNode(price, columns) {
   const node = el("span", "dish-price");
-  node.append(el("span", "price-plain", price), el("span", "price-sized", sized));
+  const sized = el("span", "price-sized");
+  sized.append(...columns.map((column) => el("span", "price-col", column)));
+  node.append(el("span", "price-plain", price), sized);
   return node;
 }
 
 function dishNode(dish, hintId) {
-  const { price, sized, sizes } = priceText(dish.prices);
+  const { price, columns, sizes } = priceText(dish.prices);
   const item = el("li", "dish");
   const pickable = dish.available && canPick();
   const body = el(pickable ? "button" : "div", "dish-body");
@@ -678,7 +863,7 @@ function dishNode(dish, hintId) {
   body.append(
     el("span", "dish-name", dish.name),
     el("span", "dish-leader"),
-    dish.available && sized ? priceNode(price, sized) : el("span", "dish-price", dish.available ? price : "Hết món"),
+    dish.available && columns?.length ? priceNode(price, columns) : el("span", "dish-price", dish.available ? price : "Hết món"),
     el("span", "dish-detail", detail),
   );
   item.append(body);
@@ -717,12 +902,14 @@ function offersNode(info) {
   return offers;
 }
 
-/** "V vừa · L lớn": what the side column's size initials stand for, for a group that has
- *  dishes in two sizes; null otherwise. Shown only where those initials are. */
+/** "Vừa  Lớn" over the side column's price columns, for a group that has dishes in two sizes;
+ *  null otherwise. Shown only where those columns are. */
 function sizeNote(dishes, tag = "span") {
   const sizes = [...new Set(dishes.filter((dish) => dish.prices.length > 1).flatMap((dish) => dish.prices.map((p) => p.size ?? "")))];
   if (!sizes.length) return null;
-  return el(tag, "size-note", sizes.map((size) => `${size.charAt(0)} ${size.toLowerCase()}`).join(" · "));
+  const note = el(tag, "size-note");
+  note.append(...sizes.map((size) => el("span", "price-col", size)));
+  return note;
 }
 
 /** Every group under its own small heading, flowing down columns like a printed menu. A group
@@ -755,7 +942,8 @@ function offersGroup(offers, titleId) {
   title.id = titleId;
   offers.removeAttribute("aria-label");
   offers.setAttribute("aria-labelledby", title.id);
-  section.append(title, offers);
+  // The restaurant applies the codes itself: nothing for the customer to type.
+  section.append(title, offers, el("p", "offers-note", "Quán tự áp mã khi đơn đủ điều kiện, không cần nhắn mã."));
   return section;
 }
 
@@ -955,6 +1143,9 @@ if (last?.role === "customer" && !state.ended) {
   state.messages.push({ role: "error", text: "Dạ trang vừa tải lại khi em đang trả lời, anh/chị bấm Gửi lại giúp em nhé.", retry: last.text, retryId: last.id });
   state.suggestions = []; // they answered the reply before this message
   save();
+} else if (last?.role === "agent" && state.sessionId && !state.ended && !state.suggestions?.length && last.meta?.number) {
+  // Reloaded while the chips were being written: ask again; the server still holds them.
+  queueMicrotask(() => loadReplies(state.sessionId, last.meta.number));
 }
 renderMessages();
 renderPad();
@@ -964,14 +1155,17 @@ fitInput();
 loadStatus();
 if (state.messages.length) scrollToEnd(false);
 
-// The dock grows (a notice, the pad bar): keep the newest message in view if it was.
-let dockHeight = 0;
-new ResizeObserver(([entry]) => {
-  const grew = entry.contentRect.height > dockHeight;
-  dockHeight = entry.contentRect.height;
-  const nearEnd = window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - dockHeight - 80;
-  if (grew && nearEnd && state.messages.length) scrollToEnd(false);
-}).observe(els.dock);
+// Something changed size (the dock with its chips or a notice, the list, the window): keep the
+// newest message in sight if it was.
+const keepEnd = () => {
+  if (pinned && state.messages.length) scrollToEnd(false);
+};
+const pinWatch = new ResizeObserver(keepEnd);
+pinWatch.observe(els.dock);
+pinWatch.observe(els.messages);
+window.addEventListener("resize", keepEnd);
+window.addEventListener("scroll", trackPin, { passive: true });
+els.messages.addEventListener("scroll", trackPin, { passive: true });
 
 // The fade above the dock says "more below": it shows only while content runs under the dock,
 // not over the empty space after the last message or the menu.
@@ -980,10 +1174,19 @@ function contentBottom(node) {
   return node.getBoundingClientRect().bottom - parseFloat(getComputedStyle(node).paddingBottom);
 }
 function updateFade() {
+  if (scrollsInCard()) {
+    // In the chat card the list itself fades at its foot, only while it has more below.
+    const list = els.messages;
+    list.classList.toggle("is-cut", list.scrollTop + list.clientHeight < list.scrollHeight - 2);
+    list.classList.toggle("is-scrolled", list.scrollTop > 2);
+    return;
+  }
+  els.messages.classList.remove("is-cut", "is-scrolled");
   const end = Math.max(contentBottom(els.welcome), contentBottom(els.messages));
   els.dock.classList.toggle("is-clear", end <= els.dock.getBoundingClientRect().top);
 }
 window.addEventListener("scroll", updateFade, { passive: true });
+els.messages.addEventListener("scroll", updateFade, { passive: true });
 // The body keeps at least the window's height, so watch what grows inside it: the welcome
 // (a menu tab) and the conversation.
 const fadeWatch = new ResizeObserver(updateFade);

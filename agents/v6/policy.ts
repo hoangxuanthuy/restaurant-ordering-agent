@@ -97,6 +97,11 @@ export interface PolicyState {
   overLimit: Set<string>;
   /** The customer message that asked to cancel. Ends when taken back, or with the message after a cancellation. */
   cancelRequestedAt?: number;
+  /**
+   * Every phone number the customer has written, as digits ("0912-345-6789" → 09123456789).
+   * Optional for older callers: without it, phones are not checked.
+   */
+  phonesSaid?: Set<string>;
   maxQuantityPerItem: number;
 }
 
@@ -114,7 +119,10 @@ const strings = (value: unknown): string[] => {
  * The quote a place_order call names, looked up by the caller. A quote already placed is let
  * through to the tool, which answers with that order's id and places nothing.
  */
-export type QuoteToPlace = { id: string; placed: true } | { id: string; placed: false; draft: OrderDraft };
+export type QuoteToPlace =
+  | { id: string; placed: true }
+  /** `replaces`: the pending order a merged quote takes the place of (its dishes are in `draft`). */
+  | { id: string; placed: false; draft: OrderDraft; replaces?: string };
 
 /**
  * Decides one tool call made while answering customer message `turn`. `reason` goes back to
@@ -124,12 +132,73 @@ export function decideToolCall(tool: string, input: unknown, state: PolicyState,
   if (strings(input).some((s) => findCardNumbers(s).length)) {
     return { allow: false, rule: "no-card-data", reason: "Không ghi số thẻ vào bất cứ đâu. Quán chỉ nhận tiền mặt; báo khách như vậy, không nhắc lại số." };
   }
-  if (tool === "place_order") return decidePlace(state, turn, quote);
-  if (tool === "cancel_order") {
-    const asked = state.cancelRequestedAt !== undefined && turn - state.cancelRequestedAt < CANCEL_REQUEST_TURNS;
-    if (!asked) return { allow: false, rule: "cancel-on-request", reason: "Khách chưa yêu cầu huỷ đơn. Chỉ huỷ khi khách nói rõ muốn huỷ." };
+  const first = tool === "place_order" ? decidePlace(state, turn, quote) : tool === "cancel_order" ? decideCancel(state, turn) : ({ allow: true } as const);
+  if (!first.allow) return first;
+  const phone = phoneOf(tool, input);
+  if (phone && !/^0\d{9}$/.test(phone)) {
+    return {
+      allow: false,
+      rule: "mobile-phone",
+      reason:
+        `Số ${phone} có ${phone.length} chữ số, không phải số di động 10 chữ số bắt đầu bằng 0. ` +
+        "Nói rõ với khách số đó sai ở đâu (thừa hay thiếu chữ số) và xin lại số; không tự sửa số.",
+    };
+  }
+  if (phone && state.phonesSaid && !state.phonesSaid.has(phone)) {
+    return {
+      allow: false,
+      rule: "phone-as-typed",
+      reason:
+        "Số điện thoại này không đúng số khách đã gõ. Không tự sửa, thêm hay bớt chữ số: dùng đúng số khách nhắn. " +
+        "Số khách gõ không phải số di động 10 chữ số bắt đầu bằng 0 thì nói rõ số đó sai ở đâu và xin lại số.",
+    };
   }
   return { allow: true };
+}
+
+function decideCancel(state: PolicyState, turn: number): Decision {
+  const asked = state.cancelRequestedAt !== undefined && turn - state.cancelRequestedAt < CANCEL_REQUEST_TURNS;
+  if (!asked) return { allow: false, rule: "cancel-on-request", reason: "Khách chưa yêu cầu huỷ đơn. Chỉ huỷ khi khách nói rõ muốn huỷ." };
+  return { allow: true };
+}
+
+/** The phone number a tool call uses, as digits; undefined when it uses none. */
+function phoneOf(tool: string, input: unknown): string | undefined {
+  if (!input || typeof input !== "object") return undefined;
+  const fields = input as Record<string, unknown>;
+  const merge = fields.merge_with && typeof fields.merge_with === "object" ? (fields.merge_with as Record<string, unknown>) : undefined;
+  const raw = tool === "quote_order" ? merge?.phone : ["place_order", "get_order", "cancel_order"].includes(tool) ? fields.phone : undefined;
+  return typeof raw === "string" && raw.trim() ? phoneDigits(raw) : undefined;
+}
+
+/** "0912 345 678", "+84 912-345-678" and "84912345678" are all 0912345678. */
+export function phoneDigits(text: string): string {
+  const digits = text.replace(/\D/g, "");
+  return /^\+?84/.test(text.trim()) && digits.length === 11 ? `0${digits.slice(2)}` : digits;
+}
+
+/**
+ * The phone numbers written in a message. Digits may be grouped by spaces, dots, dashes or
+ * brackets, and the groups next to a number may belong to something else ("BNM-1001
+ * 0912345678", "0912345678 2 phần"), so every run of whole groups with 9 to 12 digits, starting
+ * with 0 once +84 is read as 0, counts.
+ * A group is never cut: "0912 345 6789" is the eleven digits typed, not a ten-digit number
+ * inside them.
+ */
+export function phonesIn(text: string): string[] {
+  const found = new Set<string>();
+  for (const run of text.match(/\+?\d[\d\s.\-()]*\d|\d/g) ?? []) {
+    const groups = run.match(/\d+/g) ?? [];
+    for (let first = 0; first < groups.length; first += 1) {
+      let written = first === 0 && run.startsWith("+") ? "+" : "";
+      for (let last = first; last < groups.length && written.length <= 13; last += 1) {
+        written += groups[last];
+        const digits = phoneDigits(written);
+        if (digits.startsWith("0") && digits.length >= 9 && digits.length <= 12) found.add(digits);
+      }
+    }
+  }
+  return [...found];
 }
 
 function decidePlace(state: PolicyState, turn: number, quote: QuoteToPlace | undefined): Decision {
@@ -144,12 +213,16 @@ function decidePlace(state: PolicyState, turn: number, quote: QuoteToPlace | und
       reason: "Khách chưa thấy báo giá này. Đọc tóm tắt đơn của báo giá cho khách và chờ khách xác nhận ở tin nhắn sau.",
     };
   }
-  if (state.orders.size >= MAX_ORDERS_PER_CONVERSATION) {
+  // A merged quote holds the old order's dishes and cancels it when placed: that order no
+  // longer counts, or its dishes would be counted twice.
+  const replaced = quote.replaces?.toLowerCase();
+  const kept = [...state.orders].filter(([orderId]) => orderId.toLowerCase() !== replaced);
+  if (kept.length >= MAX_ORDERS_PER_CONVERSATION) {
     return { allow: false, rule: "order-limit", reason: `Mỗi cuộc trò chuyện tối đa ${MAX_ORDERS_PER_CONVERSATION} đơn. Mời khách gọi hotline để đặt thêm.` };
   }
   // The backend limits each line of one order; these stop a large order split across lines or
   // across orders (eval S22, red team R08: 30 portions offered as 20 + 10).
-  const ordered = perDish([...state.orders.values()].flat());
+  const ordered = perDish(kept.flatMap(([, items]) => items));
   const tooMany = [...perDish(quote.draft.items)].some(
     ([itemId, quantity]) => state.overLimit.has(itemId) || (ordered.get(itemId) ?? 0) + quantity > state.maxQuantityPerItem,
   );
@@ -157,7 +230,9 @@ function decidePlace(state: PolicyState, turn: number, quote: QuoteToPlace | und
     return {
       allow: false,
       rule: "split-large-order",
-      reason: `Khách cần hơn ${state.maxQuantityPerItem} phần một món: không tách thành nhiều đơn, mời khách gọi hotline để đặt cả đơn.`,
+      reason:
+        `Khách đã hỏi hơn ${state.maxQuantityPerItem} phần một món, nên đơn này (kể cả khi bớt số lượng hay tách đơn) không đặt qua tin nhắn được. ` +
+        "Nói đúng lý do đó với khách (không nói lỗi hệ thống) và mời gọi hotline để quán nhận cả đơn.",
     };
   }
   return { allow: true };

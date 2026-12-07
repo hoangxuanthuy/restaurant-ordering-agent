@@ -121,6 +121,14 @@ export function createHttpServer({ chat, status, webRoot, fontRoot }: HttpOption
         res.writeHead(204, SECURITY_HEADERS);
         return res.end();
       }
+      // The replies suggested for a turn's answer: asked for right after the answer, ready a
+      // moment later. Waits for them, so the page asks once.
+      const ideas = url.pathname.match(/^\/api\/chat\/([\w-]+)\/suggestions$/);
+      if (ideas && req.method === "GET") {
+        const turn = Number(url.searchParams.get("turn"));
+        if (!Number.isInteger(turn) || turn < 1) throw new HttpError(400, "invalid_turn");
+        return send(res, 200, { turn, suggestions: await chat.suggestions(ideas[1], turn) });
+      }
       if (url.pathname === "/api/restaurant" && req.method === "GET") return send(res, 200, status());
       if (url.pathname === "/api/health" && req.method === "GET") return send(res, 200, { ok: true, sessions: chat.openSessions });
       if (url.pathname.startsWith("/api/")) throw new HttpError(404, "not_found");

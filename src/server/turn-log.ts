@@ -12,6 +12,8 @@ export interface TurnRecord {
   at: string;
   session: string;
   turn: number;
+  /** The replies suggested after the turn's answer: a second line for the same turn. */
+  part?: "suggestions";
   latencyMs: number;
   inputTokens: number;
   cacheReadTokens: number;
@@ -28,7 +30,7 @@ export interface TurnRecord {
   error?: string;
 }
 
-export type TurnMetrics = Omit<TurnRecord, "at" | "session" | "turn" | "sessionTurns" | "sessionCostUsd" | "error">;
+export type TurnMetrics = Omit<TurnRecord, "at" | "session" | "turn" | "part" | "sessionTurns" | "sessionCostUsd" | "error">;
 
 const sum = (usage: UsageRecord[], pick: (u: UsageRecord) => number | undefined) => usage.reduce((n, u) => n + (pick(u) ?? 0), 0);
 

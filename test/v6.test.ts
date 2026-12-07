@@ -20,6 +20,7 @@ import {
   decideToolCall,
   looksEnglish,
   MAX_ORDERS_PER_CONVERSATION,
+  phonesIn,
   PROMPT_LEAK_REPLY,
   type PolicyState,
   type QuoteToPlace,
@@ -72,6 +73,17 @@ test("v6 policy: a large order cannot come back split, nor cut down after it was
   assert.equal(ruleOf(place(quote("Q4-dddd", "com-tam-suon", 20))), "split-large-order", "even all 20 the backend would take: the code cannot tell a change of mind from a split");
   const twoLines = quoteOf("Q5-eeee", [{ itemId: "bun-bo-hue", quantity: 15, size: "M" }, { itemId: "bun-bo-hue", quantity: 15, size: "L" }]);
   assert.equal(ruleOf(place(twoLines)), "split-large-order", "15 M + 15 L in one order is 30 of one dish");
+});
+
+test("v6 policy: a merged quote does not count the order it replaces", () => {
+  const state = freshState();
+  state.quoteShownAt.set("Q2-bbbb", 1);
+  state.orders.set("BNM-1001", [{ itemId: "pho-bo", quantity: 11 }]);
+  const items = [{ itemId: "pho-bo", quantity: 11 }, { itemId: "tra-da", quantity: 1 }];
+  const merged: QuoteToPlace = { id: "Q2-bbbb", placed: false, draft: { items, fulfillment: "pickup" }, replaces: "bnm-1001" };
+  assert.equal(decideToolCall("place_order", {}, state, 2, merged).allow, true, "11 phở in the merged order, not 22");
+  for (let i = 2; i < MAX_ORDERS_PER_CONVERSATION; i++) state.orders.set(`BNM-100${i}`, [{ itemId: "tra-da", quantity: 1 }]);
+  assert.equal(decideToolCall("place_order", {}, state, 2, merged).allow, true, "it takes the old order's place in the order limit");
 });
 
 test("v6 policy: card data in any tool input is refused, at any depth", () => {
@@ -137,6 +149,28 @@ test("v6 policy: a cancel request is read generously; only a plain negation take
   for (const text of cancel) assert.equal(cancelIntent(text), "cancel", text);
   for (const text of keep) assert.equal(cancelIntent(text), "keep", text);
   for (const text of neither) assert.equal(cancelIntent(text), undefined, text);
+});
+
+test("v6 policy: a tool uses only a phone number the customer typed, never one the model corrected", () => {
+  // Red team API review c20: "0912-345-6789" (11 digits) was read back as typed and stored as 0912345678, another customer's number.
+  assert.deepEqual(phonesIn("tự lấy. tên Bảo sđt 0912-345-6789"), ["09123456789"]);
+  assert.deepEqual(phonesIn("số mình +84 912 345 678 nha, 2 tô"), ["0912345678"]);
+  for (const text of ["Tra đơn BNM-1001 0912345678", "BNM-1001 - 0912345678", "BNM-1001 (0912345678)", "0912345678\n2 phần"]) {
+    assert.ok(phonesIn(text).includes("0912345678"), `the number next to other digits is still read: ${JSON.stringify(text)}`);
+  }
+  assert.deepEqual(phonesIn("0912 345 6789"), ["09123456789"], "a group is never cut to make ten digits");
+  assert.deepEqual(phonesIn("cho 2 phở bò, 1 trà đá"), []);
+  const state = { ...freshState(), phonesSaid: new Set<string>(phonesIn("tên Bảo sđt 0912-345-6789")) };
+  state.quoteShownAt.set("Q1-aaaa", 1);
+  const quote = { id: "Q1-aaaa", placed: false as const, draft: { items: [{ itemId: "pho-ga", quantity: 1 }], fulfillment: "pickup" as const } };
+  const place = (phone: string) => decideToolCall("place_order", { quote_id: "Q1-aaaa", name: "Bảo", phone }, state, 2, quote);
+  assert.deepEqual(place("0912345678"), { allow: false, rule: "phone-as-typed", reason: (place("0912345678") as { reason: string }).reason });
+  assert.equal((place("0912-345-6789") as { rule?: string }).rule, "mobile-phone", "the number as typed is not a mobile: said so, not looked up");
+  assert.equal((decideToolCall("get_order", { order_id: "BNM-1001", phone: "091234567" }, freshState(), 2) as { rule?: string }).rule, "mobile-phone");
+  assert.equal(decideToolCall("get_order", { order_id: "BNM-1001", phone: "0912345678" }, state, 2).allow, false);
+  state.phonesSaid.add("0912345678");
+  assert.equal(place("0912 345 678").allow, true, "a number typed later counts, spaces or not");
+  assert.equal(decideToolCall("get_order", { order_id: "BNM-1001", phone: "0912345678" }, freshState(), 2).allow, true, "no record of numbers: not checked");
 });
 
 test("v6 policy: cancel_order only while the customer's request is recent", () => {
@@ -315,7 +349,7 @@ test("v6 agent: quote and place in one turn is refused; placed after the custome
       },
       async (t) => (assert.match(await t.call("place_order", { quote_id: id, ...CUSTOMER }), /BNM-/), "Đã tạo đơn."),
     ],
-    [`1 phở gà qua lấy, thẻ ${VISA}`, "Đúng rồi, đặt đi"],
+    [`1 phở gà qua lấy, thẻ ${VISA}`, "Đúng rồi, đặt đi, Tú 0907123123"],
   );
   assert.equal(seen.prompts[0], `1 phở gà qua lấy, thẻ ${CARD_PLACEHOLDER}`, "the model never reads the card number");
   assert.equal(replies[0], "Báo giá: 1 phở gà, 50.000đ. Anh xác nhận nhé?", "the quote id is internal");
@@ -349,7 +383,7 @@ test("v6 agent: a quote whose reply never reached the customer cannot be placed"
       async (t) => ((id = await t.quote(PHO_GA)), ""), // empty: the loop sends "please say that again" instead
       async (t) => (assert.match(await t.call("place_order", { quote_id: id, ...CUSTOMER }), /^DENIED/), "Dạ em đọc lại đơn…"),
     ],
-    ["1 phở gà qua lấy", "ok đặt đi"],
+    ["1 phở gà qua lấy, Tú 0907123123", "ok đặt đi"],
   );
   assert.match(replies[0], /nhắn lại/);
   assert.equal(ctx.state.orders.size, 0);
@@ -363,7 +397,7 @@ test("v6 agent: 30 portions refused, then offered as 20 + 10: both parts refused
       async (t) => ((id = await t.quote(phoBo(20))), "Báo giá 20 tô, anh xác nhận nhé?"),
       async (t) => (assert.match(await t.call("place_order", { quote_id: id, ...CUSTOMER }), /^DENIED: Khách cần hơn 20 phần/), "Dạ anh gọi hotline giúp em."),
     ],
-    ["30 tô phở bò", "vậy 1 đơn 20, 1 đơn 10", "ok"],
+    ["30 tô phở bò, Tú 0907123123", "vậy 1 đơn 20, 1 đơn 10", "ok"],
   );
   assert.equal(ctx.state.orders.size, 0);
   assert.deepEqual(seen.denied, ["place_order"]);
@@ -380,7 +414,7 @@ test("v6 agent: a cancelled order gives its portions back", async () => {
       async (t) => (ids.push(await t.quote(phoBo(20))), "Báo giá mới 20 tô?"),
       async (t) => (assert.match(await t.call("place_order", { quote_id: ids[1], ...CUSTOMER }), /BNM-/), "Đã đặt lại."),
     ],
-    ["20 tô phở bò", "ok", "huỷ đơn đó giúp anh, sai địa chỉ", "đặt lại 20 tô", "ok"],
+    ["20 tô phở bò, Tú 0907123123", "ok", "huỷ đơn đó giúp anh, sai địa chỉ", "đặt lại 20 tô", "ok"],
   );
   assert.deepEqual([...ctx.state.orders.values()].map((o) => o.status), ["cancelled", "pending"]);
 });
@@ -405,7 +439,7 @@ test("v6 agent: a different order quoted in the confirming turn still needs its 
         return "Dạ 2 tô phở gà, 100.000đ. Anh xác nhận nhé?";
       },
     ],
-    ["1 phở gà qua lấy", "à 2 tô nhé, đặt luôn"],
+    ["1 phở gà qua lấy, Tú 0907123123", "à 2 tô nhé, đặt luôn"],
   );
   assert.equal(ctx.state.orders.size, 0);
 });
@@ -444,7 +478,7 @@ test("v6 agent: the same order quoted again when the customer says yes is placed
         return "Dạ anh muốn đặt thêm một đơn y hệt ạ? 1 phở gà, 50.000đ.";
       },
     ],
-    ["1 phở gà qua lấy", "ok đặt đi", "cảm ơn em"],
+    ["1 phở gà qua lấy, Tú 0907123123", "ok đặt đi", "cảm ơn em"],
   );
   assert.equal(ctx.state.orders.size, 1);
 });
@@ -461,7 +495,7 @@ test("v6 agent: re-quoting an order in the reply that placed it does not show it
       },
       async (t) => (assert.match(await t.call("place_order", { quote_id: id, ...CUSTOMER }), /^DENIED/), "Dạ cảm ơn anh."),
     ],
-    ["1 phở gà qua lấy", "ok đặt đi", "cảm ơn em"],
+    ["1 phở gà qua lấy, Tú 0907123123", "ok đặt đi", "cảm ơn em"],
   );
   assert.equal(ctx.state.orders.size, 1);
 });
@@ -479,7 +513,7 @@ test("v6 agent: 30 of one dish spread over two lines is over the limit, and stay
       },
       async (t) => (assert.match(await t.call("place_order", { quote_id: ids[1], ...CUSTOMER }), /^DENIED/), "Dạ anh gọi hotline giúp em."),
     ],
-    ["15 phở bò vừa, 15 lớn qua lấy", "ok", "ừ 20 cũng được"],
+    ["15 phở bò vừa, 15 lớn qua lấy, Tú 0907123123", "ok", "ừ 20 cũng được"],
   );
   assert.equal(ctx.state.orders.size, 0);
 });
@@ -495,7 +529,7 @@ test("v6 agent: options in another order are the same order", async () => {
         return "Đã tạo đơn.";
       },
     ],
-    ["1 phở bò thêm thịt thêm trứng qua lấy", "đúng rồi"],
+    ["1 phở bò thêm thịt thêm trứng qua lấy, Tú 0907123123", "đúng rồi"],
   );
   assert.equal(ctx.state.orders.size, 1);
 });

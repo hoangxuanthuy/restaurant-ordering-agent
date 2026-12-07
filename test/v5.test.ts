@@ -209,7 +209,7 @@ test("v5 tools: quote by dish names, numbers from the backend", () => {
   assert.ok(expected.ok);
   assert.equal(out.isError, false);
   assert.match(out.content, /^Báo giá Q1-[0-9a-f]{4} \(chưa tạo đơn/);
-  assert.match(out.content, /2 × Phở bò tái \(size Vừa, Thêm trứng chần\): 63\.000đ\/phần = 126\.000đ/, "size by name, as said to the customer");
+  assert.match(out.content, /2 × Phở bò tái \(cỡ Vừa, Thêm trứng chần\): 63\.000đ\/phần = 126\.000đ/, "size by name, in the menu's word (cỡ), as said to the customer");
   assert.ok(out.content.includes(`tổng ${vnd(expected.data.total)}`));
   assert.match(out.content, /giao tận nơi, Quận 3/);
 });

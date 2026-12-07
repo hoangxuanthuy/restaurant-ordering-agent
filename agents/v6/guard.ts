@@ -4,7 +4,7 @@ import type { TurnGuard } from "../v4/agent";
 import type { ToolCallEvent } from "../v4/tools";
 import { findQuoteId, SERVER_NAME, type ToolSession } from "../v5/tools";
 import { createAuditLog } from "./audit";
-import { cancelIntent, checkReply, decideToolCall, maskCardNumbers, perDish, type PolicyState, type QuoteToPlace } from "./policy";
+import { cancelIntent, checkReply, decideToolCall, maskCardNumbers, perDish, phonesIn, type PolicyState, type QuoteToPlace } from "./policy";
 
 const TOOL_PREFIX = `mcp__${SERVER_NAME}__`;
 const field = (input: unknown, name: string) => String((input as Record<string, unknown> | undefined)?.[name] ?? "");
@@ -25,7 +25,13 @@ const draftKey = (draft: OrderDraft) => {
  */
 export function createGuard(conversationId: string, session: ToolSession): TurnGuard {
   const audit = createAuditLog(conversationId);
-  const state: PolicyState = { quoteShownAt: new Map(), orders: new Map(), overLimit: new Set(), maxQuantityPerItem: session.info.maxQuantityPerItem };
+  const state: PolicyState = {
+    quoteShownAt: new Map(),
+    orders: new Map(),
+    overLimit: new Set(),
+    phonesSaid: new Set(),
+    maxQuantityPerItem: session.info.maxQuantityPerItem,
+  };
   /** The customer message being answered, and its text as the model read it. */
   let currentTurn = 0;
   let customerText = "";
@@ -41,14 +47,15 @@ export function createGuard(conversationId: string, session: ToolSession): TurnG
   /** The message whose reply first showed each order (by draft key), so the same order quoted again is not new. */
   const draftShownAt = new Map<string, number>();
   /** Each quote allowed into place_order, kept because the tool moves it out of session.quotes. */
-  const allowedToPlace = new Map<string, OrderDraft>();
+  const allowedToPlace = new Map<string, { draft: OrderDraft; replaces?: string }>();
 
   const quoteToPlace = (input: unknown): QuoteToPlace | undefined => {
     const id = findQuoteId(session, field(input, "quote_id"));
     if (!id) return undefined;
     if (session.placed.has(id)) return { id, placed: true };
     const draft = session.quotes.get(id);
-    return draft && { id, placed: false, draft };
+    const replaces = session.replaces?.get(id)?.orderId;
+    return draft && { id, placed: false, draft, ...(replaces ? { replaces } : {}) };
   };
 
   /** An order was placed: any other quote of the same order, earlier or later, needs its own yes. */
@@ -65,7 +72,7 @@ export function createGuard(conversationId: string, session: ToolSession): TurnG
     const quote = tool === "place_order" ? quoteToPlace(input.tool_input) : undefined;
     const decision = decideToolCall(tool, input.tool_input, state, currentTurn, quote);
     if (decision.allow) {
-      if (quote && !quote.placed) allowedToPlace.set(quote.id, quote.draft);
+      if (quote && !quote.placed) allowedToPlace.set(quote.id, { draft: quote.draft, replaces: quote.replaces });
       audit.record(currentTurn, { event: "tool_allowed", tool, input: input.tool_input });
       return {};
     }
@@ -93,10 +100,13 @@ export function createGuard(conversationId: string, session: ToolSession): TurnG
       case "place_order": {
         const id = findQuoteId(session, field(input, "quote_id"));
         const orderId = id && session.placed.get(id);
-        const draft = id && allowedToPlace.get(id);
-        if (orderId && draft) {
-          state.orders.set(orderId, draft.items);
-          forgetShownCopies(draft);
+        const allowed = id && allowedToPlace.get(id);
+        if (orderId && allowed) {
+          // A merged order replaces the one it was merged from, which the tool has cancelled.
+          const replaced = allowed.replaces?.toLowerCase();
+          for (const order of [...state.orders.keys()]) if (order.toLowerCase() === replaced) state.orders.delete(order);
+          state.orders.set(orderId, allowed.draft.items);
+          forgetShownCopies(allowed.draft);
         }
         break;
       }
@@ -118,6 +128,7 @@ export function createGuard(conversationId: string, session: ToolSession): TurnG
       // Masked before the model sees it: what the model never reads it cannot repeat or store.
       customerText = maskCardNumbers(text);
       currentTurn = turn;
+      for (const phone of phonesIn(customerText)) state.phonesSaid?.add(phone);
       quotedThisTurn = [];
       placedThisTurn = new Set();
       // A request opens at the message that asks and stays open for CANCEL_REQUEST_TURNS
